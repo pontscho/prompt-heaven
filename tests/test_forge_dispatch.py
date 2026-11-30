@@ -24,14 +24,33 @@ name-column entry, an exact `function="status"` spelling -- because every one of
 those texts already contained the word "status" before the alias existed, and a
 substring test would have passed against the old wording.
 
+Groups D-F close three ways a build or test call could report a green it never
+earned.  Each fixture command writes what it saw into a file, so the cases read
+the EFFECT (which value arrived, whether a command ran at all), never only the
+reply.  D: a build or clean target's env_schema is honoured exactly as a test
+target's -- defaults reach the command and the child env, a required key no
+layer sets refuses the target, an undeclared call env warns, and a requires:
+prerequisite gets its OWN defaults.  E: an ${env.X} that no layer defines and
+the env_schema does not declare refuses the target before its first command; a
+declared-optional key still expands to "", and so (by decision) does an unknown
+placeholder outside the env namespace.  F: a cwd (params.cwd, absolute or
+relative, or settings.cwd) that lies inside a directory with its own
+project-forge.yaml -- a git worktree, typically -- is refused before anything
+runs, prerequisites included; a plain subdirectory, the root, and a cwd outside
+the root with no descriptor of its own still run.
+
 Imported in-process (`handle_forge_call` is a pure function of its arguments and
-the config file), so no server child is started.  Fixtures are written into a
-`tempfile.mkdtemp()` workspace; group C asserts the repo tree and its bytecode
-are untouched.
+the config file), so no server child is started; groups D-F do run the
+fixtures' shell commands (`touch`, `printf`) inside the workspace.  Fixtures are
+written into a `tempfile.mkdtemp()` workspace; group C asserts the repo tree and
+its bytecode are untouched.
 
 Groups:
   A  `status` == the empty call, on every one of the empty call's four paths
   B  `status` is advertised wherever the function list is
+  D  env_schema applies to build and clean targets and prerequisites
+  E  an undefined ${env.X} is refused, never expanded to ""
+  F  a cwd inside another forge project is refused
   C  hygiene
 """
 
@@ -254,6 +273,354 @@ def group_b(suite, mod, ws):
 
 
 # ---------------------------------------------------------------------------
+# Groups D-F -- a run that cannot report a silent green
+# ---------------------------------------------------------------------------
+#
+# Each fixture command writes what it saw into a file in its cwd, so a case
+# reads the EFFECT, not the reply: a reply can say SUCCESS over a command that
+# ran with an empty argument, and only the file proves which value arrived (or
+# that the command never ran at all).
+
+YAML_ENV = (
+    "version: 1\n"
+    "build:\n"
+    "  dflt:\n"
+    "    commands:\n"
+    "      - \"printf '%s|%s' \\\"${env.BV}\\\" \\\"$BV\\\" > out_dflt.txt\"\n"
+    "    env_schema:\n"
+    "      BV:\n"
+    "        default: \"from-default\"\n"
+    "  req:\n"
+    "    commands:\n"
+    "      - \"touch ran_req.txt\"\n"
+    "    env_schema:\n"
+    "      NEED:\n"
+    "        description: \"must be supplied\"\n"
+    "        required: true\n"
+    "  pre:\n"
+    "    commands:\n"
+    "      - \"printf '%s' \\\"${env.PV}\\\" > out_pre.txt\"\n"
+    "    env_schema:\n"
+    "      PV:\n"
+    "        default: \"pre-default\"\n"
+    "test:\n"
+    "  t:\n"
+    "    requires: [pre]\n"
+    "    commands:\n"
+    "      - \"touch ran_t.txt\"\n"
+    "clean:\n"
+    "  c:\n"
+    "    commands:\n"
+    "      - \"printf '%s' \\\"$CV\\\" > out_clean.txt\"\n"
+    "    env_schema:\n"
+    "      CV:\n"
+    "        default: \"clean-default\"\n"
+)
+
+YAML_UNDEF = (
+    "version: 1\n"
+    "configuration:\n"
+    "  env:\n"
+    "    GV: \"g\"\n"
+    "build:\n"
+    "  undef:\n"
+    "    commands:\n"
+    "      - \"touch ran_undef.txt\"\n"
+    "      - \"printf '[%s]' \\\"${env.NOPE}\\\" > out_undef.txt\"\n"
+    "  after:\n"
+    "    commands:\n"
+    "      - \"touch ran_after.txt\"\n"
+    "  opt:\n"
+    "    commands:\n"
+    "      - \"printf '[%s]' \\\"${env.OPTV}\\\" > out_opt.txt\"\n"
+    "    env_schema:\n"
+    "      OPTV: \"declared, no default, not required\"\n"
+    "  glob:\n"
+    "    commands:\n"
+    "      - \"printf '[%s]' \\\"${env.GV}\\\" > out_glob.txt\"\n"
+    "  callenv:\n"
+    "    commands:\n"
+    "      - \"printf '[%s]' \\\"${env.CE}\\\" > out_callenv.txt\"\n"
+    "  bogus:\n"
+    "    commands:\n"
+    "      - \"printf '[%s]' \\\"${bogus}\\\" > out_bogus.txt\"\n"
+    "test:\n"
+    "  tundef:\n"
+    "    commands:\n"
+    "      - \"touch ran_tundef.txt\"\n"
+    "      - \"printf '[%s]' \\\"${env.TNOPE}\\\" > out_tundef.txt\"\n"
+)
+
+YAML_CWD = (
+    "version: 1\n"
+    "build:\n"
+    "  where:\n"
+    "    commands:\n"
+    "      - \"touch ran_where.txt\"\n"
+    "test:\n"
+    "  twhere:\n"
+    "    requires: [where]\n"
+    "    commands:\n"
+    "      - \"touch ran_twhere.txt\"\n"
+)
+
+YAML_CWD_SETTINGS = (
+    "version: 1\n"
+    "configuration:\n"
+    "  settings:\n"
+    "    cwd: wt\n"
+    "build:\n"
+    "  where:\n"
+    "    commands:\n"
+    "      - \"touch ran_where.txt\"\n"
+)
+
+# A worktree's own descriptor: never read by the forge under test, it exists
+# only so the cwd walk can find it.
+YAML_FOREIGN = (
+    "version: 1\n"
+    "build:\n"
+    "  where:\n"
+    "    commands:\n"
+    "      - \"true\"\n"
+)
+
+
+def read_file(path):
+    """The file's text, or None when it does not exist."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def group_d(suite, mod, ws):
+    """env_schema applies to build and clean targets exactly as to test ones."""
+    root = ws.subdir("envd")
+    ws.write_text(os.path.join("envd", CFG), YAML_ENV)
+
+    reply = mod.handle_forge_call(
+        {"function": "build", "params": {"targets": ["dflt"]}}, root, CFG)
+    got = read_file(os.path.join(root, "out_dflt.txt"))
+    suite.record("D", "build-default-reaches-command-and-env",
+                 [] if got == "from-default|from-default" else
+                 ["${env.BV}|$BV on a BUILD target was %r, want "
+                  "'from-default|from-default'" % got],
+                 detail=["the env_schema default must reach both the "
+                         "interpolated command and the child's environment",
+                         "reply: %s" % reply_text(reply)[:200]],
+                 text=reply_text(reply), showable=True)
+
+    reply = mod.handle_forge_call(
+        {"function": "build", "params": {"targets": ["req"]}}, root, CFG)
+    text = reply_text(reply)
+    ran = os.path.exists(os.path.join(root, "ran_req.txt"))
+    problems = []
+    if ran:
+        problems.append("a build target with a required env var missing RAN")
+    if "NEED" not in text or "ERROR" not in text:
+        problems.append("the reply does not name NEED as an ERROR: %s"
+                        % text[:200])
+    suite.record("D", "build-required-missing-is-an-error", problems,
+                 detail=["required: true and supplied by no layer: the target "
+                         "is not run, and the reply names the variable"],
+                 text=text, showable=True)
+
+    reply = mod.handle_forge_call(
+        {"function": "build",
+         "params": {"targets": ["req"], "env": {"NEED": "yes"}}}, root, CFG)
+    ran = os.path.exists(os.path.join(root, "ran_req.txt"))
+    suite.record("D", "control-build-required-supplied-runs",
+                 [] if ran else
+                 ["NEED supplied by params.env and the target still did not "
+                  "run: %s" % reply_text(reply)[:200]],
+                 detail=["CONTROL: the same target with NEED supplied runs"])
+
+    reply = mod.handle_forge_call(
+        {"function": "build",
+         "params": {"targets": ["dflt"], "env": {"ZZ_UNDECLARED": "1"}}},
+        root, CFG)
+    text = reply_text(reply)
+    suite.record("D", "build-undeclared-call-env-warns",
+                 [] if "passed but not declared in env_schema" in text else
+                 ["no undeclared-env warning on a build target that has an "
+                  "env_schema: %s" % text[:200]],
+                 detail=["the call-env warning a test target already gives"],
+                 text=text, showable=True)
+
+    reply = mod.handle_forge_call(
+        {"function": "test", "params": {"targets": ["t"]}}, root, CFG)
+    got = read_file(os.path.join(root, "out_pre.txt"))
+    suite.record("D", "prerequisite-gets-its-own-default",
+                 [] if got == "pre-default" else
+                 ["the requires: prerequisite saw ${env.PV} = %r, want "
+                  "'pre-default'" % got],
+                 detail=["a build target run through a test's requires: is "
+                         "resolved against its OWN env_schema",
+                         "reply: %s" % reply_text(reply)[:200]],
+                 text=reply_text(reply), showable=True)
+
+    reply = mod.handle_forge_call(
+        {"function": "clean", "params": {"targets": ["c"]}}, root, CFG)
+    got = read_file(os.path.join(root, "out_clean.txt"))
+    suite.record("D", "clean-default-reaches-env",
+                 [] if got == "clean-default" else
+                 ["$CV on a CLEAN target was %r, want 'clean-default'" % got],
+                 detail=["reply: %s" % reply_text(reply)[:200]],
+                 text=reply_text(reply), showable=True)
+
+
+def group_e(suite, mod, ws):
+    """An undefined ${env.X} is an error, never a silent empty string."""
+    root = ws.subdir("envu")
+    ws.write_text(os.path.join("envu", CFG), YAML_UNDEF)
+
+    reply = mod.handle_forge_call(
+        {"function": "build", "params": {"targets": ["undef", "after"]}},
+        root, CFG)
+    text = reply_text(reply)
+    problems = []
+    for marker in ("ran_undef.txt", "out_undef.txt"):
+        if os.path.exists(os.path.join(root, marker)):
+            problems.append("%s exists: a command of the target RAN" % marker)
+    if os.path.exists(os.path.join(root, "ran_after.txt")):
+        problems.append("the next target ran: the error did not fail the call")
+    if "NOPE" not in text or "undef" not in text or "ERROR" not in text:
+        problems.append("the reply does not name NOPE and target undef as an "
+                        "ERROR: %s" % text[:200])
+    suite.record("E", "undefined-env-ref-is-refused", problems,
+                 detail=["the reference sits in the SECOND command; the first "
+                         "command's marker proves the check precedes every "
+                         "command of the target, the next target's marker that "
+                         "fail-fast saw the error"],
+                 text=text, showable=True)
+
+    reply = mod.handle_forge_call(
+        {"function": "test", "params": {"targets": ["tundef"]}}, root, CFG)
+    text = reply_text(reply)
+    problems = []
+    if os.path.exists(os.path.join(root, "ran_tundef.txt")):
+        problems.append("a test target with an undefined ${env.TNOPE} RAN")
+    if "TNOPE" not in text or "ERROR" not in text:
+        problems.append("the reply does not name TNOPE as an ERROR: %s"
+                        % text[:200])
+    suite.record("E", "undefined-env-ref-on-test-is-refused", problems,
+                 text=text, showable=True)
+
+    for cid, target, env, want, why in (
+            ("declared-optional-expands-empty", "opt", None, "[]",
+             "declared in env_schema, no default, not required, not supplied"),
+            ("control-configuration-env-defines", "glob", None, "[g]",
+             "CONTROL: configuration.env is a defining layer"),
+            ("control-call-env-defines", "callenv", {"CE": "v"}, "[v]",
+             "CONTROL: params.env is a defining layer"),
+            ("unknown-non-env-placeholder-stays-empty", "bogus", None, "[]",
+             "DECISION: only ${env.*} is made strict; an unknown ${name} "
+             "outside the env namespace keeps expanding to '' (validate "
+             "warns)")):
+        params = {"targets": [target]}
+        if env:
+            params["env"] = env
+        reply = mod.handle_forge_call({"function": "build", "params": params},
+                                      root, CFG)
+        got = read_file(os.path.join(root, "out_%s.txt" % target))
+        suite.record("E", cid,
+                     [] if got == want else
+                     ["target %s wrote %r, want %r: %s"
+                      % (target, got, want, reply_text(reply)[:200])],
+                     detail=[why], text=reply_text(reply), showable=True)
+
+
+def group_f(suite, mod, ws):
+    """A cwd inside another forge project is refused before anything runs."""
+    root = ws.subdir("cwdroot")
+    ws.write_text(os.path.join("cwdroot", CFG), YAML_CWD)
+    plain = ws.subdir("cwdroot", "plain")
+    wt = ws.subdir("cwdroot", "wt")
+    deep = ws.subdir("cwdroot", "wt", "deep")
+    foreign = ws.write_text(os.path.join("cwdroot", "wt", CFG), YAML_FOREIGN)
+    out_plain = ws.subdir("outside-plain")
+    out_forge = ws.subdir("outside-forge")
+    out_foreign = ws.write_text(os.path.join("outside-forge", CFG),
+                                YAML_FOREIGN)
+
+    def refused(cid, function, target, cwd, cwd_dir, foreign_cfg, markers,
+                why):
+        params = {"targets": [target]}
+        if cwd is not None:
+            params["cwd"] = cwd
+        reply = mod.handle_forge_call({"function": function, "params": params},
+                                      root, CFG)
+        text = reply_text(reply)
+        problems = []
+        for marker in markers:
+            for d in {cwd_dir, root}:
+                if os.path.exists(os.path.join(d, marker)):
+                    problems.append("%s exists in %s: something RAN"
+                                    % (marker, d))
+        if "error" not in reply:
+            problems.append("the call was not refused: %s" % text[:200])
+        elif (os.path.realpath(foreign_cfg) not in text
+              or os.path.realpath(root) not in text):
+            problems.append("the refusal does not name %s and the served root: "
+                            "%s" % (foreign_cfg, text[:240]))
+        suite.record("F", cid, problems, detail=[why], text=text,
+                     showable=True)
+
+    refused("worktree-cwd-is-refused", "build", "where", "wt", wt, foreign,
+            ["ran_where.txt"],
+            "params.cwd names a subdirectory with its own %s" % CFG)
+    refused("cwd-below-worktree-is-refused", "build", "where", "wt/deep", deep,
+            foreign, ["ran_where.txt"],
+            "the walk goes UP from cwd to (excluding) the root")
+    refused("prerequisite-not-run-under-refused-cwd", "test", "twhere", wt, wt,
+            foreign, ["ran_where.txt", "ran_twhere.txt"],
+            "absolute cwd; the refusal comes before the requires: build")
+    refused("outside-root-with-own-config-is-refused", "build", "where",
+            out_forge, out_forge, out_foreign, ["ran_where.txt"],
+            "a cwd outside the root that is itself a forge project")
+
+    for cid, cwd, cwd_dir, why in (
+            ("control-plain-subdir-runs", "plain", plain,
+             "CONTROL: a subdirectory with no descriptor of its own runs"),
+            ("control-root-cwd-runs", None, root,
+             "CONTROL: the root's own descriptor is not foreign"),
+            ("outside-root-without-config-runs", out_plain, out_plain,
+             "DECISION: a cwd outside the root with no descriptor in it or "
+             "above it stays allowed")):
+        params = {"targets": ["where"]}
+        if cwd is not None:
+            params["cwd"] = cwd
+        reply = mod.handle_forge_call({"function": "build", "params": params},
+                                      root, CFG)
+        ran = os.path.exists(os.path.join(cwd_dir, "ran_where.txt"))
+        suite.record("F", cid,
+                     [] if ran and "error" not in reply else
+                     ["did not run in %s: %s" % (cwd_dir,
+                                                 reply_text(reply)[:200])],
+                     detail=[why], text=reply_text(reply), showable=True)
+
+    # settings.cwd is the other spelling of the same cwd.
+    root2 = ws.subdir("cwdroot2")
+    ws.write_text(os.path.join("cwdroot2", CFG), YAML_CWD_SETTINGS)
+    wt2 = ws.subdir("cwdroot2", "wt")
+    foreign2 = ws.write_text(os.path.join("cwdroot2", "wt", CFG), YAML_FOREIGN)
+    reply = mod.handle_forge_call(
+        {"function": "build", "params": {"targets": ["where"]}}, root2, CFG)
+    text = reply_text(reply)
+    problems = []
+    if os.path.exists(os.path.join(wt2, "ran_where.txt")):
+        problems.append("ran_where.txt exists: settings.cwd ran in the worktree")
+    if "error" not in reply or os.path.realpath(foreign2) not in text:
+        problems.append("settings.cwd into a worktree was not refused naming "
+                        "%s: %s" % (foreign2, text[:200]))
+    suite.record("F", "settings-cwd-worktree-is-refused", problems,
+                 detail=["configuration.settings.cwd: wt"], text=text,
+                 showable=True)
+
+
+# ---------------------------------------------------------------------------
 # Group C -- hygiene
 # ---------------------------------------------------------------------------
 
@@ -285,7 +652,8 @@ def run(opts=None):
     suite = H.Suite(NAME,
                     title="forge_call dispatch: `status` is the empty call on "
                           "all four of its paths, and is advertised wherever "
-                          "the function list is",
+                          "the function list is; a run cannot report a "
+                          "silent green",
                     opts=opts, mode="stream", group_width=3, cid_width=36)
 
     before = H.repo_tree()
@@ -297,6 +665,9 @@ def run(opts=None):
         suite.note("      fixture : %s" % ws.path)
         group_a(suite, mod, ws)
         group_b(suite, mod, ws)
+        group_d(suite, mod, ws)
+        group_e(suite, mod, ws)
+        group_f(suite, mod, ws)
 
     group_c(suite, before, pyc_before)
     suite.print_summary()

@@ -856,12 +856,38 @@ def _validate_target(kind: str, name: str, tdef: Any,
 def interpolate(text: str, ctx: Dict[str, str]) -> str:
 	"""Replace ${name} and ${env.X} in text using ctx mappings.
 
-	Unknown variables become empty strings (validator already warned).
+	A name missing from ctx becomes an empty string HERE. For a target's
+	commands that never happens to an ${env.X}: _execute_target refuses the
+	target first (_undefined_env_refs), so an undefined env reference is an
+	error and not a silent "". A declared-optional env_schema key is IN ctx
+	(as ""), so it still expands to "". An unknown name outside the env.
+	namespace (e.g. ${bogus}) and any reference inside an env_schema default or
+	a configuration.env value still become "" -- the validator warns for the
+	command case.
 	"""
 	def sub(match: re.Match) -> str:
 		name = match.group(1)
 		return ctx.get(name, "")
 	return INTERP_RE.sub(sub, text)
+
+
+def _undefined_env_refs(commands: List[str], ctx: Dict[str, str]) -> List[str]:
+	"""The X of every ${env.X} in commands that ctx does not define, in order.
+
+	ctx carries env.K for every key some layer set (env_schema default,
+	configuration.env, params.env) and for every key the target's env_schema
+	declares, so a name missing here is defined nowhere: running the command
+	would expand it to "" and could report a green it never earned.
+	"""
+	missing: List[str] = []
+	for cmd in commands:
+		if not isinstance(cmd, str):
+			continue
+		for match in INTERP_RE.finditer(cmd):
+			var = match.group(1)
+			if var.startswith("env.") and var not in ctx and var[4:] not in missing:
+				missing.append(var[4:])
+	return missing
 
 
 # ===========================================================================
@@ -1153,6 +1179,9 @@ def _resolve_env(env_schema: Optional[Dict[str, Any]],
 
 	Returns (env_dict, sources_dict, warnings).
 	sources_dict maps key -> one of: "override", "yaml", "default", "required-missing".
+	Applies to every target kind (build, test, clean) alike. A key left
+	"required-missing" is an ERROR for the caller (_execute_target refuses the
+	target), so it is not repeated here as a warning.
 	"""
 	env: Dict[str, str] = {}
 	sources: Dict[str, str] = {}
@@ -1191,7 +1220,6 @@ def _resolve_env(env_schema: Optional[Dict[str, Any]],
 	if env_schema:
 		for k, v in env_schema.items():
 			if isinstance(v, dict) and v.get("required") and not env.get(k):
-				warnings.append(f"required env var '{k}' is not set")
 				sources[k] = "required-missing"
 
 	return env, sources, warnings
@@ -1402,9 +1430,71 @@ def _global_env(cfg: Dict[str, Any]) -> Dict[str, Any]:
 	return (cfg.get("configuration") or {}).get("env") or {}
 
 
+def _foreign_forge_config(cwd: str, project_root: str, cfg_path: str) -> Optional[str]:
+	"""The path of another forge project's descriptor that owns cwd, or None.
+
+	This server reads ONE descriptor, <project-root>/<config>, and cwd only moves
+	the subprocess. A cwd inside a git worktree (or any directory) carrying its
+	own descriptor would run THIS root's commands against THAT tree and report
+	its result as theirs, so such a cwd is refused.
+
+	Inside the root: walk up from cwd to the root, EXCLUDING the root; any
+	directory on the way holding a file of the descriptor's name is foreign.
+	Outside the root: walk up from cwd to the filesystem root; any descriptor
+	found there other than the one this server serves is foreign. A cwd outside
+	the root with no descriptor in it or above it stays allowed.
+	"""
+	name = os.path.basename(cfg_path)
+	root = os.path.realpath(project_root)
+	abs_cfg = cfg_path if os.path.isabs(cfg_path) else os.path.join(project_root, cfg_path)
+	own = os.path.realpath(abs_cfg)
+	try:
+		inside = os.path.commonpath([root, cwd]) == root
+	except ValueError:
+		inside = False
+	d = cwd
+	while True:
+		if inside and d == root:
+			return None
+		candidate = os.path.join(d, name)
+		if os.path.isfile(candidate) and os.path.realpath(candidate) != own:
+			return candidate
+		parent = os.path.dirname(d)
+		if parent == d:
+			return None
+		d = parent
+
+
+def _resolve_cwd(cfg: Dict[str, Any], params: dict, project_root: str,
+                 cfg_path: str) -> Tuple[str, Optional[str]]:
+	"""Resolve the run's cwd (params.cwd > settings.cwd > root) and check it.
+
+	Returns (cwd, error); error is set when cwd lies in another forge project
+	(_foreign_forge_config), and then nothing of the call may run.
+	"""
+	settings = _settings(cfg)
+	cwd_raw = params.get("cwd") or settings.get("cwd") or "."
+	if not os.path.isabs(cwd_raw):
+		cwd = os.path.realpath(os.path.join(project_root, cwd_raw))
+	else:
+		cwd = os.path.realpath(cwd_raw)
+	foreign = _foreign_forge_config(cwd, project_root, cfg_path)
+	if foreign:
+		root = os.path.realpath(project_root)
+		return cwd, (
+			f"cwd {cwd} has its own {os.path.basename(cfg_path)} ({foreign}); "
+			f"this forge serves {root} and would run that root's commands "
+			f"there. Nothing was run. Launch a forge with --project-root "
+			f"{os.path.dirname(foreign)} to build that tree.")
+	return cwd, None
+
+
 def _execute_target(cfg: Dict[str, Any], kind: str, target: str,
-                    project_root: str, params: dict) -> Tuple[str, bool]:
-	"""Run all commands of one target. Returns (markdown_section, ok)."""
+                    project_root: str, params: dict, cwd: str) -> Tuple[str, bool]:
+	"""Run all commands of one target. Returns (markdown_section, ok).
+
+	cwd comes from _resolve_cwd, already checked by the calling handler.
+	"""
 	section = cfg.get(kind) or {}
 	if target not in section:
 		available = list(section.keys())
@@ -1425,19 +1515,15 @@ def _execute_target(cfg: Dict[str, Any], kind: str, target: str,
 	           or tdef.get("timeout")
 	           or settings.get("timeout")
 	           or 600)
-	cwd_raw = params.get("cwd") or settings.get("cwd") or "."
-	if not os.path.isabs(cwd_raw):
-		cwd = os.path.realpath(os.path.join(project_root, cwd_raw))
-	else:
-		cwd = os.path.realpath(cwd_raw)
-
 	base_ctx: Dict[str, str] = {
 		"ncpu": str(ncpu),
 		"target": target,
 		"cwd": cwd,
 	}
 
-	env_schema = tdef.get("env_schema") if kind == "test" else None
+	# Every kind: a build or clean target's env_schema is honoured exactly as
+	# a test target's (defaults, required, the undeclared-call-env warning).
+	env_schema = tdef.get("env_schema")
 	global_env = _global_env(cfg)
 	call_env = params.get("env") or {}
 	env_vars, env_sources, env_warnings = _resolve_env(
@@ -1460,6 +1546,26 @@ def _execute_target(cfg: Dict[str, Any], kind: str, target: str,
 	sections: List[str] = [f"### {kind}.{target}"]
 	for warn in env_warnings:
 		sections.append(f"_warning: {warn}_")
+
+	# Refused before ANY command of the target runs: a required key no layer
+	# set, or an ${env.X} no layer defines and the env_schema does not declare.
+	# Either would run the command with "" and could report a green.
+	missing_required = [k for k, src in env_sources.items() if src == "required-missing"]
+	if missing_required:
+		names = ", ".join(missing_required)
+		sections.append(
+			f"**Status**: ERROR\nrequired env var(s) {names} of {kind}.{target} "
+			f"not set (env_schema required: true; set it via params.env or "
+			f"configuration.env). Nothing was run.")
+		return "\n\n".join(sections), False
+	undefined = _undefined_env_refs(commands, base_ctx)
+	if undefined:
+		refs = ", ".join(f"${{env.{v}}}" for v in undefined)
+		sections.append(
+			f"**Status**: ERROR\n{refs} in {kind}.{target} is defined by no "
+			f"layer (env_schema default, configuration.env, params.env) and not "
+			f"declared in the target's env_schema. Nothing was run.")
+		return "\n\n".join(sections), False
 
 	ok_all = True
 	for i, cmd_template in enumerate(commands):
@@ -1486,13 +1592,17 @@ def _execute_target(cfg: Dict[str, Any], kind: str, target: str,
 	return "\n\n".join(sections), ok_all
 
 
-def handle_build(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
+def handle_build(cfg: Dict[str, Any], params: dict, project_root: str,
+                 cfg_path: str = "project-forge.yaml") -> dict:
 	try:
 		targets = _resolve_target_list(params)
 	except ValueError as exc:
 		return {"error": str(exc)}
 	if not targets:
 		return {"error": "missing 'targets' parameter"}
+	cwd, cwd_error = _resolve_cwd(cfg, params, project_root, cfg_path)
+	if cwd_error:
+		return {"error": cwd_error}
 	sections = [f"# forge build ({len(targets)} target(s))" if len(targets) > 1
 	            else f"# forge build {targets[0]}"]
 	any_fail = False
@@ -1500,20 +1610,25 @@ def handle_build(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
 		if any_fail:
 			sections.append(f"### build.{tgt}\n**Status**: SKIPPED (fail-fast)")
 			continue
-		md, ok = _execute_target(cfg, "build", tgt, project_root, params)
+		md, ok = _execute_target(cfg, "build", tgt, project_root, params, cwd)
 		sections.append(md)
 		if not ok:
 			any_fail = True
 	return {"__raw_text__": "\n\n".join(sections)}
 
 
-def handle_test(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
+def handle_test(cfg: Dict[str, Any], params: dict, project_root: str,
+                cfg_path: str = "project-forge.yaml") -> dict:
 	try:
 		targets = _resolve_target_list(params)
 	except ValueError as exc:
 		return {"error": str(exc)}
 	if not targets:
 		return {"error": "missing 'targets' parameter"}
+	# Checked before the requires: prerequisites too: they run in the same cwd.
+	cwd, cwd_error = _resolve_cwd(cfg, params, project_root, cfg_path)
+	if cwd_error:
+		return {"error": cwd_error}
 	auto_build = _bool_param(params.get("auto_build", True))
 	header = (f"# forge test ({len(targets)} target(s))" if len(targets) > 1
 	          else f"# forge test {targets[0]}")
@@ -1537,7 +1652,7 @@ def handle_test(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
 		if auto_build and requires:
 			build_ok = True
 			for br in requires:
-				md, ok = _execute_target(cfg, "build", br, project_root, params)
+				md, ok = _execute_target(cfg, "build", br, project_root, params, cwd)
 				sections.append(md)
 				if not ok:
 					build_ok = False
@@ -1548,20 +1663,24 @@ def handle_test(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
 					f"auto_build prerequisite failed.")
 				any_fail = True
 				continue
-		md, ok = _execute_target(cfg, "test", tgt, project_root, params)
+		md, ok = _execute_target(cfg, "test", tgt, project_root, params, cwd)
 		sections.append(md)
 		if not ok:
 			any_fail = True
 	return {"__raw_text__": "\n\n".join(sections)}
 
 
-def handle_clean(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
+def handle_clean(cfg: Dict[str, Any], params: dict, project_root: str,
+                 cfg_path: str = "project-forge.yaml") -> dict:
 	try:
 		targets = _resolve_target_list(params)
 	except ValueError as exc:
 		return {"error": str(exc)}
 	if not targets:
 		return {"error": "missing 'targets' parameter"}
+	cwd, cwd_error = _resolve_cwd(cfg, params, project_root, cfg_path)
+	if cwd_error:
+		return {"error": cwd_error}
 	header = (f"# forge clean ({len(targets)} target(s))" if len(targets) > 1
 	          else f"# forge clean {targets[0]}")
 	sections = [header]
@@ -1570,7 +1689,7 @@ def handle_clean(cfg: Dict[str, Any], params: dict, project_root: str) -> dict:
 		if any_fail:
 			sections.append(f"### clean.{tgt}\n**Status**: SKIPPED (fail-fast)")
 			continue
-		md, ok = _execute_target(cfg, "clean", tgt, project_root, params)
+		md, ok = _execute_target(cfg, "clean", tgt, project_root, params, cwd)
 		sections.append(md)
 		if not ok:
 			any_fail = True
@@ -2028,11 +2147,11 @@ def handle_forge_call(arguments: dict,
 			path = params.get("path", cfg_path)
 			return handle_validate(path, project_root)
 		if function == "build":
-			return handle_build(cfg, params, project_root)
+			return handle_build(cfg, params, project_root, cfg_path)
 		if function == "test":
-			return handle_test(cfg, params, project_root)
+			return handle_test(cfg, params, project_root, cfg_path)
 		if function == "clean":
-			return handle_clean(cfg, params, project_root)
+			return handle_clean(cfg, params, project_root, cfg_path)
 	except (ValueError, OSError) as exc:
 		return {"error": str(exc)}
 	except Exception as exc:

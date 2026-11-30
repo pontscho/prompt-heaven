@@ -803,12 +803,20 @@ SUITES = [
      "string is indistinguishable on the wire from one reading the constant, "
      "with the fleet's agreement asserted BETWEEN the files so the suite "
      "never holds a copy of the number it polices", 89),
+    # The no-silent-green groups D-F (env_schema on build/clean targets, an
+    # undefined ${env.X} refused, a cwd inside another forge project refused)
+    # took the count 16 -> 36, run RED first (12 of the 20 new cases failed;
+    # the 8 that passed are the controls and the two declared decisions).
     ("forge_dispatch", run_forge_dispatch,
      "forge_call dispatch: `status` answers exactly what the empty call "
      "answers on all four of its paths, each with a control proving the "
      "fixture took it, and is advertised wherever the function list is; a "
      "function-less call carrying params is refused while an explicit "
-     "`status` keeps its params", 16),
+     "`status` keeps its params; and a run cannot report a silent green -- "
+     "env_schema applies to build and clean targets and their requires: "
+     "prerequisites, a required-missing key or an ${env.X} no layer defines "
+     "refuses the target before any command runs, and a cwd inside another "
+     "forge project is refused before anything runs", 36),
     # TYPED: 5 rules x 9 hosts + 1 judged-keys + 5 control + 2 hygiene. A
     # host that learns to refuse an unknown parameter without a row here IS
     # the defect, so a count that moves when that roster moves is the alarm

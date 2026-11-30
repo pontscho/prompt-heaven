@@ -88,7 +88,7 @@ rationale lives in `docs/subsystems/tests.md`.
 | `handler_crash` | `test_handler_crash.py` | A–E |
 | `table_cells` | `test_table_cells.py` | A–G |
 | `protocol_version` | `test_protocol_version.py` | A–E |
-| `forge_dispatch` | `test_forge_dispatch.py` | A–C |
+| `forge_dispatch` | `test_forge_dispatch.py` | A–F |
 | `py_deps` | `test_py_deps.py` | A–E |
 | `search_parsers` | `test_search_parsers.py` | A–C, E |
 | `smoke` | `Scripts/_mcp_smoke_test.py` | — |
@@ -338,9 +338,11 @@ tests/
                                            the fleet's agreement asserted
                                            BETWEEN the files so the suite never
                                            holds a copy of the number)
-  test_forge_dispatch.py     groups A-C   (in-process, mkdtemp fixtures, starts
+  test_forge_dispatch.py     groups A-F   (in-process, mkdtemp fixtures, starts
                                            no server -- `status` is the empty
-                                           call on all four of its paths)
+                                           call on all four of its paths; D-F:
+                                           no silent green from env_schema,
+                                           ${env.X} or a foreign cwd)
   test_py_deps.py            groups A-E   (offline, AST only, starts nothing --
                                            pure Python 3.9 + stdlib: allowlisted,
                                            find_spec-guarded third-party imports,

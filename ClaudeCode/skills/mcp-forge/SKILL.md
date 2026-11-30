@@ -158,7 +158,18 @@ Alias: `file`. **ALWAYS** call `validate` after editing `project-forge.yaml`.
 | `filter` | object | no | `{grep, grep_context, invert_grep, head, tail}` |
 | `ncpu` | int | no | Override `configuration.settings.ncpu` |
 | `timeout` | int | no | Override per-target/global timeout (seconds) |
-| `cwd` | string | no | Override working directory |
+| `cwd` | string | no | Override the commands' working directory (root-relative or absolute). It moves the subprocess only -- the YAML read is always the root's. A cwd inside another forge project is refused (see below) |
+
+**Worktrees and other forge projects:** forge serves exactly one descriptor,
+`<--project-root>/project-forge.yaml`. A call whose cwd (`params.cwd` or
+`configuration.settings.cwd`) lies in a directory that has its own
+`project-forge.yaml` -- a git worktree, a vendored sub-project -- would run the
+ROOT's commands against that tree, so it is refused with an error and nothing
+runs (prerequisites included). The walk goes up from the cwd to, but not
+including, the root; for a cwd outside the root it goes up to `/` and only a
+descriptor other than the served one counts, so an outside cwd with no
+descriptor of its own still runs. To build a worktree, use a forge launched
+with `--project-root <worktree>`.
 
 Aliases: `t→targets`, `e→env`, `f→filter`, `j→ncpu`, `timeout_sec→timeout`.
 ```json
@@ -308,15 +319,26 @@ Variables are resolved at execution time, NOT during YAML parse.
 **env precedence** (highest wins):
 1. Call-level `params.env`
 2. `configuration.env`
-3. `env_schema.<KEY>.default` (test targets only)
-4. Otherwise empty string + a warning
+3. `env_schema.<KEY>.default` (build, test and clean targets alike)
+4. Declared in the target's `env_schema` with no default and not required:
+   empty string
+5. Otherwise: **ERROR** -- the target is refused before its first command runs,
+   naming the variable and the target
 
-Unknown variable references become empty strings; the validator emits a
-warning at validate time.
+An `${env.NAME}` in a command that no layer defines and the target's
+`env_schema` does not declare is a hard error at run time, never a silent
+empty string (the process environment is NOT a layer: `${env.HOME}` must be
+declared or set in `configuration.env`). `validate` still warns about it in
+advance. An unknown placeholder outside the `env.` namespace (anything but
+`${ncpu}`, `${target}`, `${cwd}`) still becomes an empty string with a
+validate-time warning, and so does any reference inside an `env_schema`
+default or a `configuration.env` value.
 
-## env_schema (test targets only)
+## env_schema (build, test and clean targets)
 
-Document every env var a test consumes. Two forms accepted:
+Document every env var a target consumes -- the schema applies identically to
+build, test and clean targets, and a build target run as a test's `requires:`
+prerequisite is resolved against its OWN `env_schema`. Two forms accepted:
 
 **Shorthand (description only):**
 ```yaml
@@ -337,8 +359,8 @@ env_schema:
 ```
 
 Keys MUST match `[A-Z_][A-Z0-9_]*`. A `required: true` var that is not set
-from any source produces a runtime warning and the target may still run with
-empty value — write your commands defensively.
+(or set to an empty string) from any source is a runtime **ERROR**: the target
+is refused before any of its commands runs.
 
 Passing an env var that is NOT in `env_schema` at call time also produces a
 warning but is forwarded to the subprocess. This is intentional — you can
@@ -629,8 +651,11 @@ When you create or edit `project-forge.yaml`:
 | `BLOCKED: command contains dangerous pattern` | Command matches the safety blocklist | Reword the command; the YAML is for build/test/clean, not destructive ops |
 | `TIMEOUT (killed after Ns)` | Command exceeded its timeout | Bump the per-target `timeout:` or call-level `timeout` param |
 | `target 'X' has no commands` | Missing `commands:` list | Add at least one command string |
-| `_warning: env var 'X' passed but not declared in env_schema_` | Undocumented env at call time | Add `X:` to the test's `env_schema` |
+| `_warning: env var 'X' passed but not declared in env_schema_` | Undocumented env at call time | Add `X:` to the target's `env_schema` |
 | `_warning: ${X} references undeclared env var` | Interpolation uses an unknown var | Add to `env_schema` or `configuration.env`, or remove the reference |
+| `**Status**: ERROR` `${env.X} in build.T is defined by no layer ...` | Same reference at run time: nothing was run | Same fix, or pass `X` in `params.env` |
+| `**Status**: ERROR` `required env var(s) X of build.T not set ...` | `required: true` key with no value from any layer | Pass it in `params.env` or set it in `configuration.env` |
+| `cwd ... has its own project-forge.yaml ...; this forge serves <root>` | `cwd` points into a worktree / another forge project | Use the forge launched with `--project-root` at that tree |
 
 ## Anti-patterns — do NOT do these
 

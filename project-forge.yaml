@@ -350,7 +350,7 @@ test:
       grep: 'SUITE|AGGREGATE|cases|ALL|FAIL|INFO|SKIP|CONSTANT|VERSION|INITIALIZE|MCPSERVER|control'
 
   forge_dispatch:
-    description: "forge_call's own dispatcher, imported in-process: function=status answers exactly what the empty call answers on all four of its paths (missing config, YAML parse error, validation errors, the ordinary status reply), each path with a control proving the fixture reached it, and status is named in the unknown-function error, the tool description and the inputSchema. mkdtemp fixtures only -- starts no server."
+    description: "forge_call's own dispatcher, imported in-process: function=status answers exactly what the empty call answers on all four of its paths (missing config, YAML parse error, validation errors, the ordinary status reply), each path with a control proving the fixture reached it, and status is named in the unknown-function error, the tool description and the inputSchema. Groups D-F close the silent green: a build or clean target's env_schema (defaults, required, the undeclared-call-env warning) is honoured exactly as a test target's, requires: prerequisites included; an ${env.X} that no layer defines and the env_schema does not declare, or a required key no layer sets, refuses the target before its first command (a declared-optional key still expands to empty); a cwd inside a directory with its own project-forge.yaml (a git worktree) is refused before anything runs, params.cwd and settings.cwd alike -- each proved by marker files the fixture commands write. mkdtemp fixtures only -- starts no server; D-F run touch/printf inside the workspace."
     requires: [syntax]
     commands:
       - python3 tests/run.py forge_dispatch
