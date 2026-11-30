@@ -581,3 +581,22 @@ The flag changes only where the proxy reads its own credential at startup; nothi
 ## Addendum (2026-10-28): F33 closed: --log-file is opened with O_NOFOLLOW and an fstat check
 
 The deferred finding F33 (`--log-file` opened without O_NOFOLLOW) is closed by the canonical `_configure_logging` fix made during the sd-router security review (ADR 0034, F-H, finding M10, CWE-59). The open now adds O_NOFOLLOW, then fstat, and raises OSError unless the target is a regular file owned by the effective uid; only then does it fchmod 0600. The change is in Scripts/_mcp_logging.py and was regenerated into every host that carries the block, mcp-proxy included. Test: group E `log-file-symlink-refused` in tests/test_generated_region.py. A FIFO at the path can still block the open (no O_NONBLOCK); that stays declared, the path being operator-chosen.
+
+## Addendum (2026-11-30): a lingering close after an authenticated pre-body refusal
+
+A 413, 415 or 405 sent after the bearer check and before the body was read used to close the socket with request bytes unread. The kernel's RST then broke the write of a client still sending its body: EPIPE on 20 of 20 tries against the real proxy. Node fetch (undici) therefore reported "fetch failed" instead of the 413, and an ai-soul user saw a misleading 503 retry. The body above and its addenda stay as written on their dates.
+
+### What it does
+- Those three refusals now end in `Scripts/mcp-proxy.py:_linger`, which is Apache's lingering close. It flushes, calls `shutdown(SHUT_WR)`, then reads and discards until EOF, until `Scripts/mcp-proxy.py:_HTTP_LINGER_BYTES` (64 MiB), or until the total deadline `Scripts/mcp-proxy.py:_HTTP_LINGER_S` (10 s), and then closes normally. The log records only the discarded byte count and the exception type.
+- It runs only on an authenticated connection (`Scripts/mcp-proxy.py:_refuse`). The `_precheck` refusals (400, 404, 403, 401), `send_error` and the 411 close at once, so an unauthenticated peer can never make the proxy read.
+
+### Why this is still a relay
+It changes only how a refused connection is closed; nothing relayed changes.
+
+### New declared limit (HTTP)
+An authenticated client that is refused and then neither stops writing nor closes holds a handler thread and a `--max-connections` slot for up to 10 s, and can make the proxy read and discard up to 64 MiB. Above 64 MiB the proxy closes as before, so a client sending a larger body can still miss the status. The module docstring lists this limit.
+
+### Counts
+`mcp_proxy` went from 124 to 128 cases with J51-J54 (`tests/test_mcp_proxy.py:j51_linger`), run red first.
+
+llm-router's hand-written front refuses before the body in the same way; the same fix is being ported there.

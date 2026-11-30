@@ -211,6 +211,9 @@ Declared limits (accepted, not gated)
   * Progress queued for one HTTP response is capped at _HTTP_SINK_PROGRESS_CAP
     (the newest progress item is dropped, never the response); a client that
     stops reading holds its thread until the next write times out.
+  * An authenticated client refused with 413/415/405 before its body was read
+    holds its thread and connection slot for up to _HTTP_LINGER_S while the
+    proxy discards up to _HTTP_LINGER_BYTES of the body (the lingering close).
   * A token taken from MCP_PROXY_TOKEN stays readable in /proc/<pid>/environ
     (Linux, same uid) for the proxy's lifetime: popping it from os.environ does
     not rewrite the initial environment block. --token-file is recommended;

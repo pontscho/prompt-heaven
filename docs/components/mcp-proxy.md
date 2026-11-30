@@ -10,8 +10,8 @@ sources:
   - tests/test_mcp_proxy.py
   - tests/files/mcp_proxy/tf_stub_child.py
 verified:
-  commit: 91ff40b
-  date: 2026-10-28
+  commit: c699ee2
+  date: 2026-11-30
 links:
   - 0027-the-proxy-relays-it-never-composes
   - 0008-a-serialized-read-loop-looks-like-a-dead-server
@@ -296,7 +296,31 @@ The refusals the stdlib sends itself before any of these checks run (400, 414,
 byte of the request line, method or a header `Scripts/mcp-proxy.py:send_error`.
 Every refusal goes out with an HTTP/1.1 head even when the stdlib still flags the
 request HTTP/0.9, which covers a bare two-word `GET` too
-`Scripts/mcp-proxy.py:_refuse`. `Expect: 100-continue` gets its interim
+`Scripts/mcp-proxy.py:_refuse`.
+A refusal sent before the body is read closes the connection, and on its own
+that close came too early: a socket closed with request bytes still unread makes
+the kernel send an RST, which broke the write of a client still sending its body
+(EPIPE on 20 of 20 tries against the real proxy), so Node `fetch` (undici)
+reported `fetch failed` instead of the 413, which reached an ai-soul user as a
+misleading 503 retry. So the 415, the 413 and the 405 — the refusals sent after
+the bearer check passed but before the body is read
+`Scripts/mcp-proxy.py:_post` `Scripts/mcp-proxy.py:_refuse_405` — end in a
+lingering close `Scripts/mcp-proxy.py:_linger`: the proxy flushes, shuts its
+write side with `shutdown(SHUT_WR)` (the client gets the status and a FIN), then
+reads and discards until EOF, until `Scripts/mcp-proxy.py:_HTTP_LINGER_BYTES`
+(64 MiB) or until `Scripts/mcp-proxy.py:_HTTP_LINGER_S` (10 s, a TOTAL deadline
+and not a per-recv one), whichever comes first, and only then closes. An
+`Expect: 100-continue` client gets its final status with no `100`, sends no
+body and closes, so its linger ends at once. Only a connection that
+authenticated lingers `Scripts/mcp-proxy.py:_refuse`: the refusals
+`Scripts/mcp-proxy.py:_precheck` sends before the bearer passes (400 for a
+malformed header line, 404, 403, 401), the stdlib's own `send_error` and the
+411 (there is no `Content-Length` to trust) close at once, so an
+unauthenticated peer can never make the proxy read. The lingering close is
+hand-written in this host, not in the generated `_mcp_httpfront.py` region:
+[[llm-router]] refuses before the body the same way and still closes at once
+`Scripts/llm-router.py:_refuse`; a port of the linger there is in progress and had not
+landed at c699ee2. `Expect: 100-continue` gets its interim
 `100 Continue` only after the bearer, Origin/Host, media type and body cap pass,
 just before the body is read, so a refused request gets its final status and no
 100 `Scripts/mcp-proxy.py:handle_expect_100`; any other `Expect` value is ignored.
@@ -355,7 +379,13 @@ start and the duplicate refusal `tests/test_mcp_proxy.py:group_b`, routing
 `tests/test_mcp_proxy.py:group_j` `tests/test_mcp_proxy.py:group_j_hardening`
 `tests/test_mcp_proxy.py:group_j_strict` (group J's J50 pins
 `--require-token-file` refusing `MCP_PROXY_TOKEN`, even beside `--token-file`
-`tests/test_mcp_proxy.py:j50_require_token_file`), static AST rules over the proxy source
+`tests/test_mcp_proxy.py:j50_require_token_file`, and J51-J54 pin the lingering
+close `tests/test_mcp_proxy.py:j51_linger`: an oversize body written whole
+before the client reads still gets its 413, 415 or 405 with no send error, an
+`Expect: 100-continue` 413 is answered at once, an unauthenticated 401 does
+not linger, and the byte cap, the deadline and EOF each end the drain with a
+FIN to the client, driven in-process with both constants shrunk
+`tests/test_mcp_proxy.py:j54_linger_bounds`; all four were run red first), static AST rules over the proxy source
 `tests/test_mcp_proxy.py:group_k`, the opt-in relist
 `tests/test_mcp_proxy.py:group_m` — M1-M11: the bool-only key, the default off
 and byte-identical, a refreshed description, a changed name set disabling, a
@@ -363,7 +393,8 @@ failure served stale and still rate-bounded, coalescing, the min interval, the
 HTTP front, a list during a restart, and the relist task cancelled on stop — and
 sandbox hygiene `tests/test_mcp_proxy.py:group_l`, which runs after group M so
 its snapshot sees every fixture write. Its case count is declared once, in
-`tests/run.py:SUITES`, and checked against the run; the per-group detail is the
+`tests/run.py:SUITES` (128 since J51-J54 moved it from 124), and checked
+against the run; the per-group detail is the
 suite's row in [[tests]].
 
 The proxy also sits in every fleet gate, each of which turns red on an
@@ -389,6 +420,13 @@ of the proxy meets first:
   relist timeout longer when that child is slow to list.
 - A disconnect is not a cancel, so up to `--max-inflight` abandoned calls can
   keep children busy until they finish or hit their call timeout.
+- The lingering close is bounded, not free: an authenticated client that is
+  refused 413, 415 or 405 and then neither stops writing nor closes holds a
+  handler thread and a `--max-connections` slot for up to
+  `Scripts/mcp-proxy.py:_HTTP_LINGER_S` (10 s) and can make the proxy read and
+  discard up to `Scripts/mcp-proxy.py:_HTTP_LINGER_BYTES` (64 MiB). An
+  unauthenticated peer cannot trigger it. A body larger than the byte cap is
+  closed as before, so its client can still miss the status.
 - There is no TLS: with `--allow-remote` the bearer travels in plaintext, so a
   non-loopback bind belongs on a VPN interface, never a public one. There is no
   failed-auth throttling, and the token is checked by length, charset and
