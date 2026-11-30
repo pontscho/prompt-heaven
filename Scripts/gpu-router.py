@@ -3632,6 +3632,13 @@ class Scheduler:
 
 _SD_HEADER_TIMEOUT_S = 5.0  # TOTAL bound on the request line + headers (every connection is pre-auth)
 _SD_SOCKET_TIMEOUT_S = 30.0  # per-recv / per-send socket timeout once the precheck passed
+# Lingering close after an authenticated refusal sent before the body was read
+# (413/415/405/503 queue_full, _SdHandler._linger): the unread bytes drained and
+# discarded up to this many, within this TOTAL wall time, so the close is a FIN and
+# not an RST that destroys the status line for a client still writing (mcp-proxy's
+# J51, llm-router's B36). Read at call time: the tests shrink them.
+_SD_LINGER_BYTES = 64 * 1024 * 1024
+_SD_LINGER_S = 10.0
 _SD_CONTROL_PATHS = ("/v1/models", "/v1/unload")  # the control routes (dispatched by the handlers)
 
 # The stdlib's own refusals (send_error) -> (closed-table code, FIXED message). The
@@ -3860,6 +3867,9 @@ class _SdHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
+        # True only once _precheck passed (the bearer first): the lingering close is never
+        # granted to an unauthenticated peer (_refuse).
+        self._sd_authed = False
         # Replace the stdlib's rfile with one whose raw reader enforces the total
         # header deadline. The stdlib's own is closed at once: an unclosed
         # makefile keeps the socket's fd alive after close_request (P24).
@@ -3951,7 +3961,8 @@ class _SdHandler(BaseHTTPRequestHandler):
                 command = "<other>"
             log.debug("http %s %s", _log_value(command), _log_value(self._sd_log_path()))
 
-    def _refuse(self, code: str, message: str, extra_headers: Sequence[Tuple[str, str]] = ()) -> None:
+    def _refuse(self, code: str, message: str, extra_headers: Sequence[Tuple[str, str]] = (),
+                linger: bool = False) -> None:
         """Answer closed-table *code* (the _sd_error envelope and status) and close: used
         for every refusal, so unread body bytes are never parsed as another request.
         *message* is a FIXED rule text, never a value. A HEAD gets the head only.
@@ -3962,6 +3973,22 @@ class _SdHandler(BaseHTTPRequestHandler):
         HTTP/0.9 guard (llm-router M1): parse_request sets request_version to "HTTP/0.9"
         before it parses the version word, and send_response_only writes no status line
         and no header for HTTP/0.9; every refusal is therefore sent with an HTTP/1.1 head.
+
+        *linger* (the 413, 415 and 405 of the framing and the route head, the control
+        routes' 413 and 405, and the 503 queue_full of the admission -- all sent after
+        _precheck passed and before the body was read, and only from those call sites):
+        closing a socket with unread request bytes makes the kernel send an RST, and a
+        client still writing its body (Node fetch/undici) then sees EPIPE/ECONNRESET
+        instead of the status. Those refusals end with _linger, the lingering close. It is
+        honoured only once this connection authenticated (_sd_authed, set by _precheck):
+        an unauthenticated peer must never make the router read (the 401, the precheck's
+        own 400s and send_error close at once). The 411 does not linger: there is no
+        Content-Length to trust; neither do the 404s, the other 400s (a body-deadline
+        400 included) nor the 503 shutting_down: a drain would hold a handler thread
+        while the router stops. For the same reason a lingering refusal sent once
+        `closing` is set closes at once. None of these sites holds a scheduler
+        reservation (the admission is taken after the framing, and queue_full is the
+        admission refused), so a linger holds only this connection's slot.
         """
         if getattr(self, "request_version", None) == "HTTP/0.9":
             self.request_version = "HTTP/1.1"
@@ -3982,6 +4009,37 @@ class _SdHandler(BaseHTTPRequestHandler):
             log.warning("http refused status=%d peer=%s", status, _log_value(self.client_address[0]))
         else:
             log.debug("http refused status=%d code=%s", status, _log_value(code))
+        if linger and self._sd_authed and not self.server.closing.is_set():
+            self._linger()
+
+    def _linger(self) -> int:
+        """The lingering close (Apache's pattern) after a refusal sent before the body was
+        read: flush, shut the write side (the client gets the status and a FIN; an Expect:
+        100-continue client sends nothing and closes, so this ends at once), then read and
+        discard until EOF, _SD_LINGER_BYTES or the TOTAL _SD_LINGER_S deadline, whichever
+        is first (both read at call time). The normal close follows. Any OSError or
+        timeout just ends it. Reads the socket directly, never self.rfile (the header
+        reader's deadline is off by now). Returns the number of bytes discarded; only that
+        count and an exception type are ever logged (ADR 0011)."""
+        sock = self.connection
+        cap = _SD_LINGER_BYTES
+        drained = 0
+        deadline = time.monotonic() + _SD_LINGER_S
+        try:
+            self.wfile.flush()
+            sock.shutdown(socket.SHUT_WR)
+            while drained < cap:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                sock.settimeout(left)
+                chunk = sock.recv(min(65536, cap - drained))
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError as exc:   # socket.timeout included: the linger just ends
+            log.debug("http linger ended: %s after %d byte(s)", type(exc).__name__, drained)
+        return drained
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The stdlib's own refusals (400/414/431/501/505), mapped into the closed table
@@ -4035,6 +4093,7 @@ class _SdHandler(BaseHTTPRequestHandler):
             self._refuse("invalid_request", "an Origin header is not accepted")
             return False
         self.connection.settimeout(_SD_SOCKET_TIMEOUT_S)
+        self._sd_authed = True
         return True
 
 
@@ -4142,10 +4201,11 @@ def _sd_error(code: str, message: str) -> Tuple[int, bytes]:
 
 
 def _sd_reply_refuse(handler: "_SdHandler", code: str, message: str,
-                     extra_headers: Sequence[Tuple[str, str]] = ()) -> None:
-    """A pipeline refusal: marks the exchange answered, then _refuse."""
+                     extra_headers: Sequence[Tuple[str, str]] = (), linger: bool = False) -> None:
+    """A pipeline refusal: marks the exchange answered, then _refuse (*linger*: the
+    lingering close, see _SdHandler._refuse for the sites that pass it)."""
     handler._sd_replied = True
-    handler._refuse(code, message, extra_headers)
+    handler._refuse(code, message, extra_headers, linger=linger)
 
 
 def _sd_write_result(handler: "_SdHandler", result: Optional[TicketResult]) -> None:
@@ -4318,7 +4378,8 @@ def _sd_control_body(handler: "_SdHandler") -> Optional[bytes]:
         return None
     length = int(lengths[0].strip()) if lengths else 0
     if length > _SD_CONTROL_BODY_LIMIT:
-        _sd_reply_refuse(handler, "body_too_large", "a control request body is over the control body limit")
+        _sd_reply_refuse(handler, "body_too_large", "a control request body is over the control body limit",
+                         linger=True)
         return None
     if length and ((handler.headers.get("Expect") or "").strip().lower() == "100-continue"
                    and handler.request_version >= "HTTP/1.1"):
@@ -4403,7 +4464,8 @@ def _sd_control(handler: "_SdHandler", method: str, model: Optional[str], path: 
     names no route the plan declares and is answered like the bare one once <x> is a
     configured model (404 model_unknown otherwise)."""
     if method != _SD_CONTROL_METHOD[path]:
-        _sd_reply_refuse(handler, "method_not_allowed", "this control route takes %s only" % _SD_CONTROL_METHOD[path])
+        _sd_reply_refuse(handler, "method_not_allowed", "this control route takes %s only" % _SD_CONTROL_METHOD[path],
+                         linger=True)
         return
     body = _sd_control_body(handler)
     if body is None:
@@ -4432,7 +4494,7 @@ def _sd_framing(handler: "_SdHandler", upstream: str) -> Optional[Tuple[int, str
     length = int(lengths[0].strip())
     # The kind token's cap (chat 32 MiB, embed 4 MiB) or the plain body_limit, whichever is smaller.
     if length > _sd_body_cap(upstream, handler.server.settings.body_limit):
-        _sd_reply_refuse(handler, "body_too_large", "the request body is over the body limit")
+        _sd_reply_refuse(handler, "body_too_large", "the request body is over the body limit", linger=True)
         return None
     ok, ctype = handler._single_header("Content-Type")
     if ok and ctype and _sd_has_ctl(ctype):
@@ -4442,7 +4504,8 @@ def _sd_framing(handler: "_SdHandler", upstream: str) -> Optional[Tuple[int, str
     media = (ctype or "").split(";", 1)[0].strip().lower() if ok else ""
     allowed = _SD_ROUTE_MEDIA[upstream]
     if media not in allowed:
-        _sd_reply_refuse(handler, "unsupported_media_type", "Content-Type must be %s" % " or ".join(allowed))
+        _sd_reply_refuse(handler, "unsupported_media_type", "Content-Type must be %s" % " or ".join(allowed),
+                         linger=True)
         return None
     for name in _SD_KIND_FORWARD.get(ROUTES[upstream], ()):
         # A header that crosses the hop for this kind (R7): at most once, short, printable ASCII.
@@ -4526,6 +4589,7 @@ def _sd_pipeline(handler: "_SdHandler", method: str, started: float) -> None:
         return
     server = handler.server
     if server.closing.is_set():
+        # No linger: a drain would hold this thread while the router stops (_refuse).
         _sd_reply_refuse(handler, "shutting_down", _SD_ERROR_TEXT["shutting_down"])
         return
     raw = handler._sd_raw_target()
@@ -4537,7 +4601,8 @@ def _sd_pipeline(handler: "_SdHandler", method: str, started: float) -> None:
     index = settings.model_index  # model id (or app name) -> app: read at the edges only
     head = _sd_route_head(method, raw, index)
     if isinstance(head, RouteError):
-        _sd_reply_refuse(handler, head.code, head.message)
+        # Only the 405 lingers; the route head's 404s and 400s close at once (_refuse).
+        _sd_reply_refuse(handler, head.code, head.message, linger=head.code == "method_not_allowed")
         return
     prefix_model, upstream = head
     if prefix_model is not None and not _sd_kind_accepts(settings.models[index[prefix_model]].kind, upstream):
@@ -4550,7 +4615,9 @@ def _sd_pipeline(handler: "_SdHandler", method: str, started: float) -> None:
     scheduler = server.scheduler
     reservation = scheduler.try_admit()
     if reservation is None:
-        _sd_reply_refuse(handler, "queue_full", _SD_ERROR_TEXT["queue_full"], (("Retry-After", "1"),))
+        # The linger holds no reservation: none was granted (handler._sd_reservation stays None).
+        _sd_reply_refuse(handler, "queue_full", _SD_ERROR_TEXT["queue_full"], (("Retry-After", "1"),),
+                         linger=True)
         return
     handler._sd_reservation = reservation
     # The interim answer handle_expect_100 withheld, now that auth and admission passed (P32).

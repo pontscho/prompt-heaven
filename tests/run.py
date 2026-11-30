@@ -1185,8 +1185,10 @@ SUITES = [
      "secret leaks, static rules, "
      "hygiene", 501),
     # TYPED: a fixed case table (A 18, L 50, R 23, D 27, S 31, Q-sched 24,
-    # Q-http 6, T 17, P 49, U 21, G 6, E2E 6 = 278), so a count that moves is
-    # the alarm.
+    # Q-http 6, T 17, P 54, U 21, G 6, E2E 6 = 283; the lingering close after
+    # an authenticated pre-body refusal, mcp-proxy's J51-J54 and llm-router's
+    # B36-B39, added P50-P54, run RED first: 278 -> 283), so a count that
+    # moves is the alarm.
     ("gpu_router", run_gpu_router,
      "gpu-router, the supervisor and proxy for stable-diffusion.cpp "
      "sd-server and inferNO-style LLM apps: config refusals, one app loaded "
@@ -1197,8 +1199,9 @@ SUITES = [
      "and readiness probe, streamed llm answers (incremental, chunked, an "
      "allow-listed head, no kill on a client abort, a truncated end that "
      "never looks complete), OpenAI-shaped refusals, bearer auth, "
+     "a lingering close after an authenticated 413/415/405/queue_full, "
      "structure-only logs, static rules, end-to-end through llm-router "
-     "(sdcpp and rawllm routes) and across the two app kinds", 278),
+     "(sdcpp and rawllm routes) and across the two app kinds", 283),
     # TYPED: a fixed case table (A 7, B 1, E 3), so a count that moves is the alarm.
     ("tshark_fields", run_tshark_fields,
      "mcp-tshark analyze's `fields` parameter, in-process with tshark "

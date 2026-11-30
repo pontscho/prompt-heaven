@@ -48,7 +48,9 @@ Groups:
                              racing unloads
   T        retries        -- retry counts, request_timeout, poison prompt, the restart budget
   P        proxy          -- auth, routing, framing refusals, byte-exact relay, startup lines
-  R        routing        -- route_request and sniff_model (pure)
+                             (P50-P54: the lingering close after an authenticated
+                             413/415/405/queue_full sent before the body was read)
+  R      routing        -- route_request and sniff_model (pure)
   U        unload         -- /v1/unload, ?force=1, the control routes
   G        front policy   -- the injected front policy pin (ADR 0029)
   A        static         -- AST over the router source
@@ -7027,6 +7029,11 @@ GP_CASES = (
     "P47 bind list: every address answers",
     "P48 one bind failure aborts startup",
     "P49 peer listeners share the cap",
+    "P50 oversize body written whole",
+    "P51 queue_full, body written whole",
+    "P52 401/400/411: no linger",
+    "P53 linger cut at byte cap/deadline",
+    "P54 linger only authed, not closing",
 )
 
 GQH_CASES = (
@@ -7072,6 +7079,17 @@ QH_BUSY_S = 3.0              # the stub's answer delay while a QH1 request is qu
 QH_LOOP_BODY = 128 * 1024    # each departed client's body in QH3
 QH_RACE_CAP = 2              # QH4: max_connections; N = cap + _SD_CONTROL_RESERVE (4) clients
 QH_RACE_N = QH_RACE_CAP + 4
+# P50-P54: the lingering close after an authenticated refusal sent before the body was read
+# (413, 415, 405, 503 queue_full; mcp-proxy's J51-J54, llm-router's B36-B39).
+P_LINGER_BODY = 4 * 1024 * 1024 + 1   # P50/P51: written whole; over the 4 MiB embed cap, far over any socket buffer
+P_LINGER_ROUNDS = 4                   # P50: rounds per row (5 rows), P51: queue_full rounds
+P_LINGER_PROMPT_S = 3.0               # P52: a refusal with nothing to drain is over within this
+P_LINGER_PROBE_S = 1.5                # P52: how long the client keeps writing after the router's FIN
+P_LINGER_CAP = 256 * 1024             # P53: the shrunk _SD_LINGER_BYTES
+P_LINGER_DEADLINE_S = 1.0             # P53: the shrunk _SD_LINGER_S
+P_LINGER_SLACK_S = 1.0                # P53: a cut must land within the deadline + this
+P_LINGER_FEED = 4 * 1024 * 1024       # P53: what the never-closing client offers (far over the cap)
+P_EMBED = "/v1/embeddings"
 
 
 class _PResp:
@@ -8861,9 +8879,278 @@ def p49(mod, sandbox):
                       "active stay per listener"]
 
 
+# -- the lingering close (P50-P54) ---------------------------------------------------
+
+def _p_linger_exchange(port, head, body):
+    """(_PResp, send error, recv error) of one request whose head and WHOLE body are
+    written before any read -- a Node fetch/undici upload (mcp-proxy's J51, llm-router's
+    B36).  An error is the exception type that cut the write / the read, else None."""
+    send_error = recv_error = None
+    chunks, eof = [], False
+    sock = socket.create_connection((LOOPBACK, port), timeout=WAIT_CEILING_S)
+    try:
+        try:
+            sock.sendall(head)
+            if body:
+                sock.sendall(body)
+        except OSError as exc:
+            send_error = type(exc).__name__
+        deadline = time.monotonic() + WAIT_CEILING_S
+        while not eof:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            sock.settimeout(min(left, 0.5))
+            try:
+                data = sock.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError as exc:
+                recv_error = type(exc).__name__
+                eof = True
+                break
+            if not data:
+                eof = True
+            chunks.append(data)
+    finally:
+        sock.close()
+    return _PResp(b"".join(chunks), eof), send_error, recv_error
+
+
+def _p_linger_rounds(port, rows, rounds):
+    """(problems, detail rows): every (label, method, target, ctype, code) row driven
+    *rounds* times by _p_linger_exchange with P_LINGER_BODY written whole."""
+    problems, got = [], []
+    for label, method, target, ctype, code in rows:
+        seen = {}
+        for _i in range(rounds):
+            head = _p_head(port, method, target, ctype=ctype, length=P_LINGER_BODY)
+            resp, send_error, recv_error = _p_linger_exchange(port, head, b"x" * P_LINGER_BODY)
+            key = "%r/%s" % (resp.status, send_error or recv_error or "sent")
+            seen[key] = seen.get(key, 0) + 1
+            if send_error or recv_error:
+                problems.append("%s: answered %s, send error %s, recv error %s"
+                                % (label, resp.describe(), send_error, recv_error))
+            else:
+                problems += _p_refused(label, resp, code)
+        got.append("%s x%d %s" % (label, rounds, seen))
+    return problems, got
+
+
+@_q_live
+def p50(mod, sandbox, names, optional):
+    # A client that writes the whole oversize body before it reads: the 413, 415 and 405 sent
+    # before the body was read (image and control routes) must reach it, not a reset.
+    optional.append("A")
+    rows = (("413 embed cap", "POST", P_EMBED, P_JSON, "body_too_large"),
+            ("415 image", "POST", _p_m("A", P_GEN), "text/plain", "unsupported_media_type"),
+            ("405 image", "PUT", _p_m("A", P_GEN), P_JSON, "method_not_allowed"),
+            ("405 control", "PUT", "/v1/models", P_JSON, "method_not_allowed"),
+            ("413 control", "POST", "/v1/unload", P_JSON, "body_too_large"))
+    with _p_front(mod, sandbox, {"A": _p_entry(sandbox, "A")}) as w:
+        problems, got = _p_linger_rounds(w.port, rows, P_LINGER_ROUNDS)
+        if not w.settled(0):
+            problems.append("a lingering refusal left %d admission(s) taken" % w.admitted())
+    if read_starts(sandbox, "A"):
+        problems.append("a refused oversize request started the model")
+    return problems[:8] + w.problems, ["answers     : %s" % "; ".join(got),
+                                       "body        : %d bytes written whole before any read"
+                                       % P_LINGER_BODY]
+
+
+@_q_live
+def p51(mod, sandbox, names, optional):
+    # The 503 queue_full + Retry-After: 1 is sent before the body too: with the one admission
+    # held by a head-only request, a client writing its whole body must read the 503.
+    optional.append("A")
+    problems = []
+    with _p_front(mod, sandbox, {"A": _p_entry(sandbox, "A")}, cap=1) as w:
+        holder = _p_open(w.port, _p_head(w.port, "POST", _p_m("A", P_GEN), length=16))
+        try:
+            if not wait_until(lambda: w.admitted() == 1):
+                return problems + ["the holder was not admitted (admitted %d)" % w.admitted()], []
+            more, got = _p_linger_rounds(w.port, (("503 queue_full", "POST", _p_m("A", P_GEN), P_JSON,
+                                                   "queue_full"),), P_LINGER_ROUNDS)
+            problems += more
+            if w.admitted() != 1:
+                problems.append("admitted %d after the queue_full rounds, expected the holder's 1"
+                                % w.admitted())
+        finally:
+            holder.close()
+        if not w.settled(0):
+            problems.append("admitted %d after the holder left, expected 0" % w.admitted())
+    if read_starts(sandbox, "A"):
+        problems.append("a queue_full request started the model")
+    return problems[:8] + w.problems, ["answers     : %s" % "; ".join(got),
+                                       "cap 1 held by a head-only request; %d-byte bodies written whole"
+                                       % P_LINGER_BODY]
+
+
+@_q_live
+def p52(mod, sandbox, names, optional):
+    # A refusal outside the linger set closes at once: after the router's FIN the client keeps
+    # writing; a router that is gone answers with a reset, a lingering one would drain it.
+    # 401 (unauthenticated), 400 (the precheck's post-bearer Origin refusal) and 411 (authenticated,
+    # but no Content-Length to trust).
+    optional.append("A")
+    rows = (("401 wrong token", dict(token=P_WRONG_TOKEN, length=P_LINGER_BODY), "unauthorized"),
+            ("400 Origin", dict(length=P_LINGER_BODY, extra=["Origin: http://tf.invalid"]), "invalid_request"),
+            ("411 chunked", dict(extra=["Transfer-Encoding: chunked"]), "length_required"))
+    problems, got = [], []
+    with _p_front(mod, sandbox, {"A": _p_entry(sandbox, "A")}) as w:
+        for label, kw, code in rows:
+            sock = _p_open(w.port, _p_head(w.port, "POST", _p_m("A", P_GEN), **kw))
+            try:
+                t0 = time.monotonic()
+                resp = _PResp(*_p_read(sock, P_LINGER_PROMPT_S))
+                took = time.monotonic() - t0
+                problems += _p_refused(label, resp, code)
+                if took >= P_LINGER_PROMPT_S:
+                    problems.append("%s: took %.2fs, expected under %gs" % (label, took, P_LINGER_PROMPT_S))
+                time.sleep(0.2)
+                cut, sent = None, 0
+                sock.settimeout(0.2)
+                probe_end = time.monotonic() + P_LINGER_PROBE_S
+                while cut is None and time.monotonic() < probe_end:
+                    try:
+                        sent += sock.send(b"x" * 1024)
+                    except socket.timeout:
+                        continue
+                    except OSError as exc:
+                        cut = type(exc).__name__
+                    time.sleep(0.05)
+                if cut is None:
+                    problems.append("%s: the router kept accepting %d byte(s) for %gs after the answer: "
+                                    "it lingered" % (label, sent, P_LINGER_PROBE_S))
+                got.append("%s in %.2fs, later write cut by %s after %d byte(s)"
+                           % (resp.describe(), took, cut, sent))
+            finally:
+                sock.close()
+    return problems + w.problems, ["answers     : %s" % "; ".join(got)]
+
+
+def p53(mod, sandbox):
+    """_SdHandler._linger in-process over a loopback TCP pair with _SD_LINGER_BYTES /
+    _SD_LINGER_S shrunk: a client that never stops writing is cut at the byte cap, one that
+    never writes and never closes at the wall deadline, one that closes ends it at once;
+    every cut leaves the client a FIN (the write side was shut first).  llm-router's B39."""
+    linger = getattr(getattr(mod, "_SdHandler", None), "_linger", None)
+    missing = [n for n in ("_SD_LINGER_BYTES", "_SD_LINGER_S") if not hasattr(mod, n)]
+    if linger is None or missing:
+        return ["no _SdHandler._linger / %s in the router" % (", ".join(missing) or "-")], []
+    problems, lines = [], []
+    saved = (mod._SD_LINGER_BYTES, mod._SD_LINGER_S)
+    with patched(mod, (("_SD_LINGER_BYTES", P_LINGER_CAP), ("_SD_LINGER_S", P_LINGER_DEADLINE_S))):
+        for mode in ("cap", "deadline", "eof"):
+            lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            cli = srv = None
+            stop = threading.Event()
+            feeder = None
+            try:
+                lst.bind((LOOPBACK, 0))
+                lst.listen(1)
+                cli = socket.create_connection(lst.getsockname(), timeout=WAIT_CEILING_S)
+                srv, _addr = lst.accept()
+
+                def feed(cli=cli, stop=stop):
+                    chunk, sent = b"x" * 65536, 0
+                    cli.settimeout(0.2)
+                    while not stop.is_set() and sent < P_LINGER_FEED:
+                        try:
+                            cli.sendall(chunk)
+                            sent += len(chunk)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            return
+
+                if mode == "cap":
+                    feeder = threading.Thread(target=feed, name="tf-linger-feed", daemon=True)
+                    feeder.start()
+                elif mode == "eof":
+                    cli.shutdown(socket.SHUT_WR)
+                handler = types.SimpleNamespace(connection=srv, wfile=io.BytesIO())
+                t0 = time.monotonic()
+                drained = linger(handler)
+                took = time.monotonic() - t0
+                stop.set()
+                if feeder is not None:
+                    feeder.join(P_LINGER_SLACK_S + 1.0)
+                cli.settimeout(P_LINGER_SLACK_S)
+                try:
+                    fin = cli.recv(1) == b""
+                except OSError:
+                    fin = False
+                if not fin:
+                    problems.append("%s: the client saw no FIN after the linger" % mode)
+                if mode == "cap":
+                    if drained != P_LINGER_CAP or took >= P_LINGER_DEADLINE_S + P_LINGER_SLACK_S:
+                        problems.append("cap: drained %r in %.2fs, expected %d before the deadline"
+                                        % (drained, took, P_LINGER_CAP))
+                elif mode == "deadline":
+                    if drained != 0 or not (P_LINGER_DEADLINE_S - 0.1 <= took
+                                            < P_LINGER_DEADLINE_S + P_LINGER_SLACK_S):
+                        problems.append("deadline: drained %r in %.2fs, expected 0 at ~%gs"
+                                        % (drained, took, P_LINGER_DEADLINE_S))
+                elif drained != 0 or took >= P_LINGER_SLACK_S:
+                    problems.append("eof: drained %r in %.2fs, expected 0 at once" % (drained, took))
+                lines.append("%-12s: drained %r byte(s) in %.2fs, client FIN %s" % (mode, drained, took, fin))
+            except Exception as exc:  # noqa: BLE001 -- any raise is the case's finding
+                problems.append("%s: case raised %s: %s" % (mode, type(exc).__name__, exc))
+            finally:
+                stop.set()
+                for s in (cli, srv, lst):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+    lines.append("bounds      : _SD_LINGER_BYTES %d, _SD_LINGER_S %g (shrunk in-process; live %d, %g)"
+                 % (P_LINGER_CAP, P_LINGER_DEADLINE_S, saved[0], saved[1]))
+    return problems, lines
+
+
+def p54(mod, sandbox):
+    """The linger gate in _SdHandler._refuse, in-process on a bare handler object whose
+    _linger is a recorder: linger=True lingers only on an authenticated connection
+    (_sd_authed, set by _precheck) while the router is not closing; linger=False never.
+    The answer itself is written in every row."""
+    cls = getattr(mod, "_SdHandler", None)
+    if cls is None or getattr(cls, "_linger", None) is None:
+        return ["no _SdHandler._linger in the router"], []
+    problems, lines = [], []
+    for authed, closing, flag, want in ((True, False, True, 1), (True, True, True, 0),
+                                        (False, False, True, 0), (True, False, False, 0)):
+        label = "authed %s, closing %s, linger=%s" % (authed, closing, flag)
+        handler = object.__new__(cls)
+        event = threading.Event()
+        if closing:
+            event.set()
+        handler.server = types.SimpleNamespace(closing=event, settings=None)
+        handler.wfile = io.BytesIO()
+        handler.request_version = "HTTP/1.1"
+        handler.command = "POST"
+        handler.requestline = "POST %s HTTP/1.1" % P_GEN
+        handler.client_address = (LOOPBACK, 0)
+        handler._sd_authed = authed
+        calls = []
+        handler._linger = lambda calls=calls: calls.append(1) or 0
+        try:
+            handler._refuse("body_too_large", "tf rule", linger=flag)
+        except Exception as exc:  # noqa: BLE001 -- the missing seam is the finding
+            problems.append("%s: _refuse raised %s: %s" % (label, type(exc).__name__, str(exc)[:120]))
+            continue
+        if not handler.wfile.getvalue().startswith(b"HTTP/1.1 413 "):
+            problems.append("%s: the 413 head was not written" % label)
+        if len(calls) != want:
+            problems.append("%s: _linger called %d time(s), expected %d" % (label, len(calls), want))
+        lines.append("%-40s: _linger x%d" % (label, len(calls)))
+    return problems, lines
+
+
 GP_FUNCS = (p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16, p17, p18, p19,
             p20, p21, p22, p23, p24, p25, p26, p27, p28, p29, p30, p31, p32, p33, p34, p35, p36,
-            p37, p38, p39, p40, p41, p42, p43, p44, p45, p46, p47, p48, p49)
+            p37, p38, p39, p40, p41, p42, p43, p44, p45, p46, p47, p48, p49, p50, p51, p52, p53, p54)
 
 
 # -- Q-http ---------------------------------------------------------------------------
