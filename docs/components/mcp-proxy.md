@@ -10,7 +10,7 @@ sources:
   - tests/test_mcp_proxy.py
   - tests/files/mcp_proxy/tf_stub_child.py
 verified:
-  commit: 323b66c
+  commit: e3a15a5
   date: 2026-11-30
 links:
   - 0027-the-proxy-relays-it-never-composes
@@ -25,6 +25,7 @@ links:
   - 0015-ambiguity-is-the-defect
   - 0029-the-http-front-is-a-domain
   - mcp-sandbox
+  - gpu-router
 ---
 
 # mcp-proxy
@@ -320,7 +321,7 @@ unauthenticated peer can never make the proxy read. The lingering close is
 hand-written in this host, not in the generated `_mcp_httpfront.py` region:
 [[llm-router]] refuses before the body the same way and carries its own
 hand-written port of the linger since `323b66c`, with the same bounds and the
-same authenticated-only rule `Scripts/llm-router.py:_linger`. `Expect: 100-continue` gets its interim
+same authenticated-only rule `Scripts/llm-router.py:_linger`, and [[gpu-router]] carries a third hand-written port since `e3a15a5`, which also lingers after its 503 `queue_full` `Scripts/gpu-router.py:_linger`. `Expect: 100-continue` gets its interim
 `100 Continue` only after the bearer, Origin/Host, media type and body cap pass,
 just before the body is read, so a refused request gets its final status and no
 100 `Scripts/mcp-proxy.py:handle_expect_100`; any other `Expect` value is ignored.

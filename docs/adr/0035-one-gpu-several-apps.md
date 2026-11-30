@@ -466,3 +466,25 @@ The readiness section declined the `[serve] Ready` log line partly because readi
 ## Addendum (2026-11-18): An llm app's slow exit no longer leaves a zombie behind the ladder (26f6b20)
 
 An inferNO-style llm app was observed on production (2026-11-15 to 2026-11-18) to take about 6.5-7 s to exit after SIGTERM, longer than the reaping wait of the default 5 + 2 + 2 s stop ladder. On Linux its unreaped leader kept the group answering signal 0, so every ladder row of the abort matrix above could leave the app a DEAD zombie answering `unload_failed` until a restart. The ladder's confirm step and the zombie re-probe now `poll()` the leader before each signal-0 probe `Scripts/gpu-router.py:reap_dead_leader`. The abort matrix, `stop_grace` and its default are unchanged. The decision and its tests (QS23, QS24; `gpu_router` 276 to 278) are recorded in ADR 0034's addendum of 2026-11-18. The component page is [[gpu-router]].
+
+## Addendum (2026-11-30): A lingering close after an authenticated pre-body refusal (e3a15a5)
+
+A refusal sent after _precheck passed and before the body was read used to close the socket with request bytes unread. The kernel's RST then broke the write of a client still sending its body: P50 and P51, run red first, saw BrokenPipe or ConnectionReset on 20 of 20 and 4 of 4 tries against the real router, and through llm-router's rawllm relay any such status but a 413 recovered from the broken pipe became a 502. This is the defect mcp-proxy fixed in c699ee2 (ADR 0027) and llm-router in 323b66c (ADR 0028, addendum of 2026-11-30); gpu-router is the third host, and the linger is hand-written here as in both, not in the generated _mcp_httpfront.py region. The body above and its addenda stay as written on their dates.
+
+### What it does
+- The framing's 413 body_too_large and 415 (`Scripts/gpu-router.py:_sd_framing`), the route head's 405 only (`linger=head.code == "method_not_allowed"`), the 503 queue_full with Retry-After: 1 (`Scripts/gpu-router.py:_sd_pipeline`) and the control routes' 405 and 413 (`Scripts/gpu-router.py:_sd_control`, `Scripts/gpu-router.py:_sd_control_body`) pass linger=True through `Scripts/gpu-router.py:_sd_reply_refuse` to `Scripts/gpu-router.py:_refuse`. They end in `Scripts/gpu-router.py:_linger`, Apache's lingering close: flush, shutdown(SHUT_WR), read and discard until EOF, `Scripts/gpu-router.py:_SD_LINGER_BYTES` (64 MiB) or the total deadline `Scripts/gpu-router.py:_SD_LINGER_S` (10 s), then the normal close. It reads the socket directly, never rfile, and logs only the discarded byte count and an exception type (ADR 0011).
+- It runs only when the call site asked, the connection authenticated (_sd_authed: False in setup, True at the end of `Scripts/gpu-router.py:_precheck` after the bearer, header, Host and Origin checks) and closing is unset. The 401, the precheck's own 400s, send_error, every 411, the other 400s and the 404s, the 503 shutting_down, the generated connection-cap 503 and the 400 after a body-deadline partial read close at once.
+- The 503 queue_full lingers by owner decision (2026-11-30), although llm-router has no counterpart: it depends on load rather than on the request, so it is the refusal most likely to race a large body.
+- No linger site holds a scheduler reservation: admission is taken after the framing, and queue_full is the admission refused. A linger holds only its own connection slot.
+
+### Effect on the llm-router integration
+llm-router's bodies are under its 32 MiB chat cap, so its write now completes, and a gpu-router 413 reaches it as an ordinary upstream answer, mapped 413 by its status table (a queue_full 503 becomes its 529). The broken-pipe 413 recovery in `Scripts/llm-router.py:_rt_send` stays as the fallback for a close that still resets. No end-to-end case drives this path since the linger landed.
+
+### Why this is still one GPU, several apps
+It changes only how a refused connection is closed. Scheduling, the abort matrix and the relay do not change.
+
+### New declared limits
+An authenticated refused client that neither stops writing nor closes holds a handler thread and a connection slot (conn_sem) for up to 10 s and can make the router read and discard up to 64 MiB; queue_full is the site that fires under load. Above 64 MiB the router closes as before, so the status can still be lost. The 400 after a body-deadline partial read does not linger and can still reset. No case drives an Expect: 100-continue client at a linger site. The race between closing and a running linger is pinned only at the gate (P54), not live.
+
+### Counts
+`gpu_router` went from 278 to 283 cases (group P 49 to 54) with P50-P54 (`tests/test_gpu_router.py:p50` .. `tests/test_gpu_router.py:p54`), run red first (P50 20/20, P51 4/4 BrokenPipe/ConnectionReset), and was measured green: 283/283.

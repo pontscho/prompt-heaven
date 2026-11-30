@@ -3,15 +3,15 @@ name: gpu-router
 type: component
 status: active
 title: gpu-router — a supervisor and reverse proxy for one GPU's apps (sd-server and inferNO-style LLM engines)
-description: The stdlib-only HTTP front that owns one GPU's apps -- a 0600 JSON config of apps, each one child process serving one or more model ids, of kind sd (stable-diffusion.cpp sd-server, buffered answers) or llm (inferNO-style, streamed answers), with the listener keys under CLI over config over default; an edge-only model-id index, one kind table, a readiness probe path and an optional fixed child port; one strict FIFO with one request in flight and a swap when the head names another app, except that an opt-in embed_capable llm app has its embeddings and rerank answered by another resident READY embed_capable app; a per-app state machine with one definition of resident, queued and forced unloads through any model id that answer 200 only once the child's process group is verified gone; streamed llm answers through a bounded queue with an allow-listed head and a strict de-chunker; the abort matrix under which a client abort closes the upstream and kills nothing; retries and a restart budget that disables; the child's merged output read into the log by one reader per child, and the zombie a surviving group leaves and how to clear it; a closed table of OpenAI-shaped error codes; the llm-router sdcpp and rawllm integration through a bearer; how it is tested against two adversarial stub children; the code-mode security review and its fix round; and what it declares rather than gates.
+description: The stdlib-only HTTP front that owns one GPU's apps -- a 0600 JSON config of apps, each one child process serving one or more model ids, of kind sd (stable-diffusion.cpp sd-server, buffered answers) or llm (inferNO-style, streamed answers), with the listener keys under CLI over config over default; an edge-only model-id index, one kind table, a readiness probe path and an optional fixed child port; one strict FIFO with one request in flight and a swap when the head names another app, except that an opt-in embed_capable llm app has its embeddings and rerank answered by another resident READY embed_capable app; a per-app state machine with one definition of resident, queued and forced unloads through any model id that answer 200 only once the child's process group is verified gone; streamed llm answers through a bounded queue with an allow-listed head and a strict de-chunker; the abort matrix under which a client abort closes the upstream and kills nothing; retries and a restart budget that disables; the child's merged output read into the log by one reader per child, and the zombie a surviving group leaves and how to clear it; a closed table of OpenAI-shaped error codes; the lingering close after an authenticated refusal sent before the body is read; the llm-router sdcpp and rawllm integration through a bearer; how it is tested against two adversarial stub children; the code-mode security review and its fix round; and what it declares rather than gates.
 sources:
   - Scripts/gpu-router.py
   - tests/test_gpu_router.py
   - tests/files/gpu_router/tf_stub_sd.py
   - tests/files/gpu_router/tf_stub_llm.py
 verified:
-  commit: 26f6b20
-  date: 2026-11-18
+  commit: e3a15a5
+  date: 2026-11-30
 links:
   - llm-router
   - mcp-proxy
@@ -272,6 +272,47 @@ model-management routes are not proxied.
    finish alike) while polling for a departed client every
    `Scripts/gpu-router.py:_SD_CLIENT_POLL_S`, then writes the stream or the
    buffered answer.
+
+**The lingering close.** A refusal sent before the body is read closes the
+connection, and on its own that close came too early: a socket closed with
+request bytes still unread makes the kernel send an RST, which broke the write of
+a client still sending its body, so a client such as Node `fetch` (undici) saw
+EPIPE/ECONNRESET instead of the status (20 of 20 tries for P50 and 4 of 4 for
+P51, BrokenPipe or ConnectionReset, when they were run red first), and through
+[[llm-router]]'s raw relay any such status but a recovered 413 became a 502. So
+the refusals sent after `_precheck` passed but before the body is read pass
+`linger=True` through `Scripts/gpu-router.py:_sd_reply_refuse` to
+`Scripts/gpu-router.py:_refuse`: the framing's 413 `body_too_large` and 415
+`Scripts/gpu-router.py:_sd_framing`, the route head's 405 only (the call site
+passes `linger=head.code == "method_not_allowed"`, so the route head's 404s and
+400s do not), the 503 `queue_full` with `Retry-After: 1`
+`Scripts/gpu-router.py:_sd_pipeline`, and the control routes' 405 and 413
+`Scripts/gpu-router.py:_sd_control` `Scripts/gpu-router.py:_sd_control_body`.
+Those end in a lingering close `Scripts/gpu-router.py:_linger`: the router
+flushes, shuts its write side with `shutdown(SHUT_WR)` (the client gets the
+status and a FIN), then reads and discards until EOF, until
+`Scripts/gpu-router.py:_SD_LINGER_BYTES` (64 MiB) or until
+`Scripts/gpu-router.py:_SD_LINGER_S` (10 s, a TOTAL deadline and not a
+per-recv one), whichever comes first, and only then closes. It reads the socket
+directly, never `rfile` (the header reader's deadline is off by then), and logs
+only the discarded byte count and an exception type. An `Expect: 100-continue`
+client gets its final status with no `100` (the interim answer is sent only after
+admission), sends no body and closes, so its linger ends at once. The linger runs
+only when the call site asked for it, the connection authenticated
+(`_sd_authed`, False from `setup` and set True at the end of
+`Scripts/gpu-router.py:_precheck`, after the bearer, header, `Host` and `Origin`
+checks) and the router is not shutting down (`closing` unset)
+`Scripts/gpu-router.py:_refuse`: the 401, the precheck's own 400s, the stdlib's
+own `send_error`, every 411 (there is no `Content-Length` to trust), the other
+400s and the 404s, the 503 `shutting_down` (a drain would hold a handler thread
+while the router stops), the generated connection-cap 503 and the 400 after a
+body-deadline partial read close at once, so an unauthenticated peer can never
+make the router read. No linger site holds a scheduler reservation: the
+admission is taken after the framing, and `queue_full` is the admission refused,
+so a linger holds only its own connection slot. This is the third host of the
+lingering close, after [[mcp-proxy]] (`c699ee2`) and [[llm-router]] (`323b66c`),
+hand-written here like theirs, not in the generated `_mcp_httpfront.py` region
+(`e3a15a5`).
 
 **Model selection.** The `/m/<x>/` prefix is authoritative: with it the body
 is never sniffed and its `model` is ignored (D-11), which is what lets
@@ -722,12 +763,19 @@ error naming `backends.<n>.auth_header` `Scripts/llm-router.py:_rt_cfg_backend`.
   without a wait limit; and a rawllm backend in front of gpu-router needs an
   `idle_timeout` above the longest queue wait it should survive, because a
   queued request sees no byte. A body over the chat cap is refused 413
-  `body_too_large` from the head alone and the connection closed while
-  llm-router is still writing; llm-router reads that head after the broken pipe
-  and answers its own 413 `request_too_large` rather than a 502 (best effort:
-  on Linux a reset can discard the unread head)
-  `Scripts/llm-router.py:_rt_send`. The details are [[llm-router]]'s *Raw LLM
-  relay*.
+  `body_too_large` from the head alone, before the body is read. Since
+  `e3a15a5` that refusal ends in the lingering close (*Request flow* above), so
+  llm-router's write completes and the 413 reaches it as an ordinary upstream
+  answer, relayed through its status table as a 413 with the endpoint's error
+  shape `Scripts/llm-router.py:raw_response`; a `queue_full` 503 arrives the same
+  way and becomes llm-router's 529. llm-router's broken-pipe recovery stays as
+  the fallback for a close that still resets (a body above the 64 MiB linger
+  cap, an upstream that does not linger): it reads the head that is already
+  waiting and answers its own 413 `request_too_large` rather than a 502, for a
+  413 only and best effort, since on Linux a reset can discard the unread head
+  `Scripts/llm-router.py:_rt_send`. No end-to-end case drives a gpu-router 413
+  through llm-router since the linger landed. The details are [[llm-router]]'s
+  *Raw LLM relay*.
 
 The end-to-end group drives both: an `sdcpp` round trip, a swap, a forced unload
 and a wrong key (E1-E4), chat, image and embedding requests interleaved across
@@ -777,7 +825,7 @@ The groups, in run order `tests/test_gpu_router.py:GROUP_ORDER`:
 | S | spawn, readiness, the stop ladder, the group sweep, the budget; the probe path and status (S21), a fixed `child_port` and one spawn (S22), the child's output in the log: DEBUG rows, the sanitizer and caps, the WARNING tail, a reader that ends on its stop flag, the `/proc` member listing, a surviving group recorded on `survivor` (S23-S31) | `tests/test_gpu_router.py:GS_CASES` |
 | Q-sched | one in flight, queued and forced unloads, cancel (QS8: cancelling a running request kills nothing), the admission race; the rate-limited zombie WARNING (QS17), the output tail after a crash (QS18), a failed start whose group survived left a zombie (QS19); embeddings and rerank served by the resident embed_capable app with no spawn, no stop and the body byte-exact (QS20), an addressed resident, an empty GPU and a non-capable addressed app as before (QS21), a non-capable resident swapped out and a chat path never retargeted (QS22); a leader that exits after the whole ladder is reaped by the re-probe, the zombie clears and the next request starts the app (QS23), a reaped leader beside a live group member stays a zombie until the member is gone (QS24) | `tests/test_gpu_router.py:GQS_CASES` |
 | T | retries, `request_timeout`, the poison prompt, the restart budget; a squatter never sees a request (T14), the llm timeouts abort without a kill (T15, T17), shutdown mid-stream (T16) | `tests/test_gpu_router.py:GT_CASES` |
-| P | auth, routing, framing, the byte-exact relay, startup lines, the error table; the config `port` and `bind` (P39, P40), the llm routes (P41), the per-kind caps with 411 first, and the real table at the default `body_limit`: a 20 MiB chat body relayed, chat 32 MiB + 1 and embed 4 MiB + 1 refused 413 unread (P42), the `anthropic-*` headers (P43), the stream head allow-list (P44), an incremental chunked stream (P45), a mid-stream EOF never replayed (P46), several listeners: every address answers (P47), one bind failure aborts startup (P48), what a `peer` listener shares and keeps (P49) | `tests/test_gpu_router.py:GP_CASES` |
+| P | auth, routing, framing, the byte-exact relay, startup lines, the error table; the config `port` and `bind` (P39, P40), the llm routes (P41), the per-kind caps with 411 first, and the real table at the default `body_limit`: a 20 MiB chat body relayed, chat 32 MiB + 1 and embed 4 MiB + 1 refused 413 unread (P42), the `anthropic-*` headers (P43), the stream head allow-list (P44), an incremental chunked stream (P45), a mid-stream EOF never replayed (P46), several listeners: every address answers (P47), one bind failure aborts startup (P48), what a `peer` listener shares and keeps (P49); the lingering close: the 413 (embed cap and control), the 415, the image and control 405 reach a client that writes its whole body before reading, with no admission left taken (P50), so does the 503 `queue_full` with the one admission held (P51) `tests/test_gpu_router.py:_p_linger_exchange`, the 401, a post-bearer `Origin` 400 and the 411 close at once and are not drained (P52), the byte cap, the deadline and EOF each end the drain with a FIN to the client, in-process with both constants shrunk (P53) `tests/test_gpu_router.py:p53`, and the gate in `_refuse` on a bare handler: authenticated, not closing and asked for, or no linger (P54) `tests/test_gpu_router.py:p54` | `tests/test_gpu_router.py:GP_CASES` |
 | Q-http | departed clients, the disconnect loop, the over-cap race, racing unloads; a client that leaves a stream kills nothing (QH6) | `tests/test_gpu_router.py:GQH_CASES` |
 | U | `/v1/unload`, `?force=1`, `/v1/models`; every id listed (U19), unload through any id (U20), a force mid-stream (U21) | `tests/test_gpu_router.py:GU_CASES` |
 | G | the injected front policy (ADR 0029) | `tests/test_gpu_router.py:GG_CASES` |
@@ -806,7 +854,8 @@ zombie diagnostics (`5de1f34`) to 271 (S23-S31, QS17-QS19), and the opt-in
 `embed_capable` key (`8e8638c`) to 276 (L 50, D 27, Q-sched 22: L50, D27,
 QS20-QS22). The chat cap raise (`9d8cfa7`) left it at 276: it widened P42 by a
 second block on the real table and R21's expected caps, adding no case. The
-late leader reap (`26f6b20`) moved it to 278 (Q-sched 24: QS23, QS24). P47 and P48 bind
+late leader reap (`26f6b20`) moved it to 278 (Q-sched 24: QS23, QS24), and
+the lingering close (`e3a15a5`) to 283 (P 54: P50-P54), red first. P47 and P48 bind
 `127.0.0.2` only where the host can (Linux, where all of 127/8 is up); on macOS
 they exercise `127.0.0.1` alone and say so in their detail, and P48 then fails
 on the unbindable second address instead of a held port. P49 needs no second
@@ -876,6 +925,19 @@ additions.
   answer part of the memory worst case does not multiply; the per-connection
   control-body part does, and the docstring's figure is written for one
   listener.
+- **The lingering close is bounded, not free** (CWE-770). An authenticated
+  client refused 413, 415, 405 or 503 `queue_full` before its body was read that
+  then neither stops writing nor closes holds a handler thread and a connection
+  slot (`conn_sem`) for up to `Scripts/gpu-router.py:_SD_LINGER_S` (10 s) and
+  can make the router read and discard up to
+  `Scripts/gpu-router.py:_SD_LINGER_BYTES` (64 MiB); `queue_full` is the site
+  that fires under load, so a burst of refused clients can keep slots busy
+  while the queue drains. An unauthenticated peer cannot trigger it. A body
+  larger than the byte cap is closed as before, so its client can still miss the
+  status, and the 400 after a body-deadline partial read does not linger and can
+  still reset. No case drives an `Expect: 100-continue` client at a linger site,
+  and the race between `closing` and a linger already running is pinned only at
+  the gate (P54), not live.
 - **`queue_full` counts reservations.** A completed ticket keeps its slot until
   its answer is written, so a slow reader or a slow body sender (up to the
   120 s body deadline `Scripts/gpu-router.py:_SD_BODY_DEADLINE_S`) holds request

@@ -11,7 +11,7 @@ sources:
   - tests/test_llm_router.py
   - tests/files/llm_router/README.md
 verified:
-  commit: 323b66c
+  commit: e3a15a5
   date: 2026-11-30
 links:
   - 0028-route-by-model-translate-at-the-edge
@@ -1350,10 +1350,14 @@ none; the only client headers that travel are `anthropic-version` and
 `anthropic-beta` on `/v1/messages`, each once, 1-256 printable ASCII
 characters. An upstream 3xx is never followed.
 
-**An upstream that refuses on the head.** A gpu-router in front answers an
-oversized body `413 body_too_large` from its head alone and closes while the
-router is still writing the body, so the write ends in `BrokenPipeError` or
-`ConnectionResetError`. The one sender then reads the response head that is
+**An upstream that refuses on the head.** An upstream that answers an
+oversized body with a 413 from its head alone and closes while the router is
+still writing the body makes the write end in `BrokenPipeError` or
+`ConnectionResetError`. Before `e3a15a5` a gpu-router in front did exactly
+this with its `413 body_too_large`; since then it lingers after the refusal, so
+its 413 normally arrives as an ordinary upstream answer and what follows is the
+fallback for an upstream that does not linger, or a body over its linger cap.
+The one sender then reads the response head that is
 already waiting: when it is a 413, the client gets the router's own 413 —
 `request_too_large` with the fixed text "the request body is over the upstream
 body limit", in the endpoint's shape (the Anthropic error on `/v1/messages`, the
@@ -1525,7 +1529,11 @@ and the 529 "router shutting down" (a drain would hold a handler thread while
 the router stops) close at once, so an unauthenticated peer can never make the
 router read. This is a port of [[mcp-proxy]]'s lingering close (`c699ee2`),
 hand-written in this host like the proxy's, not in the generated
-`_mcp_httpfront.py` region.
+`_mcp_httpfront.py` region. [[gpu-router]] carries a third port since
+`e3a15a5` `Scripts/gpu-router.py:_linger`, so its 413 `body_too_large` now
+reaches this router's raw relay as an ordinary upstream answer and the
+broken-pipe 413 recovery of `Scripts/llm-router.py:_rt_send` (*Raw LLM relay*) is left
+as the fallback for a close that still resets.
 
 **Outbound: SSRF policy.** The backend's host is resolved on every connect and
 **every** address it resolves to is vetted; one refused address refuses the hop
@@ -2095,6 +2103,9 @@ read before relying on one of them. In brief:
   upstream's head is still readable after the broken pipe. This was found and
   measured on macOS; on Linux a reset can discard an unread response head, so
   some early 413s may still end as the 502 `Scripts/llm-router.py:_rt_send`.
+  Since `e3a15a5` a gpu-router upstream lingers after its 413, so this
+  recovery matters only for an upstream that does not linger or a body over
+  its 64 MiB linger cap.
 - **The raw endpoints parse before the slot.** Up to 32 MiB of JSON is parsed
   before `--max-llm-requests` is consulted, the same exposure class as the
   existing body limit. The caps (32 MiB chat, 4 MiB embeddings and rerank) and
