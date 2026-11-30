@@ -882,7 +882,8 @@ SUITES = [
     # the distinct-character token floor on both sources = 112; the relist
     # work added group M, M1-M11 = 123; the security round 1 -> 2 added
     # J50, --require-token-file refusing MCP_PROXY_TOKEN, run RED first =
-    # 124), so a count that moves is the alarm, not noise.
+    # 124; the lingering close after an authenticated pre-body refusal added
+    # J51-J54, run RED first = 128), so a count that moves is the alarm, not noise.
     ("mcp_proxy", run_mcp_proxy,
      "mcp-proxy, the aggregating relay: config refusals, eager start and "
      "duplicate-tool refusal, id/progress remapping, cancel forwarded with "
@@ -898,7 +899,7 @@ SUITES = [
      "on shutdown, NaN / over-long numbers refused -32700; the opt-in "
      "per-child relist (bool-only, default off byte-identical, name set "
      "frozen, stale on failure, coalesced, min interval, cancelled on "
-     "stop)", 124),
+     "stop); a lingering close after an authenticated 413/415/405", 128),
     # TYPED: a fixed case table (A 21, B 23, C 22, D 7, E 34, F 9, G 13,
     # H 28, I 17, N 23 = 197), the rows of plan Steps 7-13, so a count that moves
     # is the alarm, not noise.  F9 (validation round 1) drives layer D live

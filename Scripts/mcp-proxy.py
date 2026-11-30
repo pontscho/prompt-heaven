@@ -446,6 +446,12 @@ _HTTP_SOCKET_TIMEOUT_S = 30.0     # per-recv socket timeout after auth
 _HTTP_KEEPALIVE_S = 15.0          # SSE ": keepalive" comment interval while a tools/call waits
 _HTTP_BRIDGE_TIMEOUT_S = 5.0      # bound on every handler-thread wait on the loop (H1, round 3)
 _HTTP_SINK_PROGRESS_CAP = 1024    # queued progress items per HTTP response; response, markers + sentinel never dropped
+# Lingering close after an authenticated refusal sent before the body was read
+# (413/415/405, _ProxyHttpHandler._linger): the unread bytes drained and
+# discarded up to this many, within this TOTAL wall time, so the close is a FIN
+# and not an RST that destroys the status line for a client still writing.
+_HTTP_LINGER_BYTES = 64 * 1024 * 1024
+_HTTP_LINGER_S = 10.0
 # Extra headers of the stdlib's own refusals (send_error: 400/414/431/501/505),
 # answered fixed and body-less (R-0069).
 # Refresh: python3 Scripts/amalgamate.py -- do not edit inside the region (§8).
@@ -2484,7 +2490,7 @@ class _ProxyHttpHandler(BaseHTTPRequestHandler):
             log.warning("http bridge failed: %s", type(exc).__name__)
             raise _Closing() from None
 
-    def _refuse(self, status: int, extra_headers=(), body: bytes = b"") -> None:
+    def _refuse(self, status: int, extra_headers=(), body: bytes = b"", linger: bool = False) -> None:
         """Answer and close: used for every response sent before the body is
         consumed, so unread body bytes are never parsed as the next request.
 
@@ -2496,6 +2502,15 @@ class _ProxyHttpHandler(BaseHTTPRequestHandler):
         keeps it for a bare two-word `GET /`, which reaches do_GET), and
         send_response_only writes no status line and no header for HTTP/0.9.
         Every refusal is therefore sent with an HTTP/1.1 head.
+
+        *linger* (the 413, 415 and 405 after _precheck passed): closing a
+        socket with unread request bytes makes the kernel send an RST, and a
+        client still writing its body (Node fetch/undici) then sees
+        EPIPE/ECONNRESET instead of the status. Those refusals end with
+        _linger, the lingering close. It is honoured only once this connection
+        authenticated: an unauthenticated peer must never make the proxy read
+        (the 400/401/403/404 and send_error close at once). The 411 does not
+        linger either: there is no Content-Length to trust.
         """
         if getattr(self, "request_version", None) == "HTTP/0.9":
             self.request_version = "HTTP/1.1"
@@ -2512,6 +2527,36 @@ class _ProxyHttpHandler(BaseHTTPRequestHandler):
             log.warning("http refused status=%d peer=%s", status, self.client_address[0])
         else:
             log.debug("-> http id=%s %s status=%d", None, "refused", status)
+        if linger and self._authed:
+            self._linger()
+
+    def _linger(self) -> int:
+        """The lingering close (Apache's pattern) after a refusal sent before
+        the body was read: flush, shut the write side (the client gets the
+        status and a FIN; an Expect: 100-continue client sends nothing and
+        closes, so this ends at once), then read and discard until EOF,
+        _HTTP_LINGER_BYTES or the TOTAL _HTTP_LINGER_S deadline, whichever is
+        first. The normal close follows. Any OSError or timeout just ends it.
+        Returns the number of bytes discarded; only that count and an
+        exception type are ever logged."""
+        sock = self.connection
+        drained = 0
+        deadline = time.monotonic() + _HTTP_LINGER_S
+        try:
+            self.wfile.flush()
+            sock.shutdown(socket.SHUT_WR)
+            while drained < _HTTP_LINGER_BYTES:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                sock.settimeout(left)
+                chunk = sock.recv(min(65536, _HTTP_LINGER_BYTES - drained))
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError as exc:   # socket.timeout included: the linger just ends
+            log.debug("http linger ended: %s after %d byte(s)", type(exc).__name__, drained)
+        return drained
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The stdlib's own refusals (400/414/431/501/505, and any other it
@@ -2567,7 +2612,7 @@ class _ProxyHttpHandler(BaseHTTPRequestHandler):
 
     def _refuse_405(self) -> None:
         if self._precheck():
-            self._refuse(405, [("Allow", "POST, DELETE")])
+            self._refuse(405, [("Allow", "POST, DELETE")], linger=True)
 
     def do_GET(self) -> None:  # noqa: N802 -- stdlib dispatch name
         self._refuse_405()
@@ -2640,7 +2685,7 @@ class _ProxyHttpHandler(BaseHTTPRequestHandler):
         # parameter) is exactly application/json -- never a prefix match (F28)
         ok, ctype = self._single_header("Content-Type")
         if not ok or (ctype or "").split(";", 1)[0].strip().lower() != "application/json":
-            self._refuse(415)
+            self._refuse(415, linger=True)
             return
         # 6. framing: Content-Length only, within --max-body-bytes
         if "Transfer-Encoding" in self.headers:
@@ -2652,7 +2697,7 @@ class _ProxyHttpHandler(BaseHTTPRequestHandler):
             return
         length = int(lengths[0].strip())
         if length > settings.max_body:
-            self._refuse(413)
+            self._refuse(413, linger=True)
             return
         # 6a. the interim answer handle_expect_100 withheld, now that the bearer,
         # Origin/Host, media type and framing passed (the stdlib's condition,

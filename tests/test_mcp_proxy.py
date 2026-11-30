@@ -38,11 +38,13 @@ The case count is TYPED in run.py's SUITES table: this is a fixed case table,
 so a count that moves is the alarm.  The total below is the expected value; the
 run is authoritative.
 
-Total: 123 cases (A 13, B 7, C 6, D 4, E 4, F 5, G 8, H 1, I 6, J 49, K 5,
+Total: 128 cases (A 13, B 7, C 6, D 4, E 4, F 5, G 8, H 1, I 6, J 54, K 5,
 L 4, M 11; the round-1/2/3 reviews added A13, G6, G7, J34-J42 and L4; R-0069
 added J43, R-0076 J44, R-0075 J45; R-0067/R-0068 added G8 and J46; R-0072
 added K5 and J47; R-0089 added J48, R-0090 J49; the relist work added group M,
-M1-M11).  Group M runs before group L, the hygiene snapshot.
+M1-M11; the security round 1 -> 2 added J50; the lingering close after an
+authenticated pre-body refusal added J51-J54).  Group M runs before group L,
+the hygiene snapshot.
 
 Usage:
   python3 tests/test_mcp_proxy.py
@@ -4078,6 +4080,9 @@ def group_j_hardening(suite, fixture_root):
     # J45 -- an ordered shutdown removes the ready file only while it is ours.
     j45_ready_file(suite, fixture_root, mod, mod_why)
 
+    # J51-J54 -- an authenticated refusal before the body lingers, an unauthenticated one never.
+    j51_linger(suite, fixture_root, mod, mod_why)
+
 
 # -- J34-J42: the round-1/2/3 security-review rows of group J -----------------
 
@@ -4829,6 +4834,228 @@ def j45_ready_file(suite, fixture_root, mod, mod_why):
     lines.append("declared    : a replace between the read and the unlink is not seen; "
                  "SIGKILL leaves the file")
     suite.record(GJ, cid, problems, detail=lines)
+
+
+# -- J51-J54: the lingering close after an authenticated refusal --------------
+
+J51_BODY = 8 * 1024 * 1024   # J51: the oversize body a client writes WHOLE before it reads
+J51_ROUNDS = 10              # J51: 413 rounds; the 415 and 405 rows run half as many
+J52_PROMPT_S = 3.0           # J52/J53: a refusal with nothing to drain is over within this
+J53_PROBE_S = 1.5            # J53: how long the client keeps writing after the server's FIN
+J54_CAP = 256 * 1024         # J54: the shrunk _HTTP_LINGER_BYTES
+J54_DEADLINE_S = 1.0         # J54: the shrunk _HTTP_LINGER_S
+J54_SLACK_S = 1.0            # J54: a cut must land within the deadline + this
+J54_FEED = 4 * 1024 * 1024   # J54: what the never-closing client offers (far over the cap)
+
+
+def linger_exchange(client, method, pairs, length, body):
+    """(status, closed, send error) of one request whose head and WHOLE body
+    are written before any read -- a Node fetch/undici upload. *status* is the
+    first response head's status (None if none arrived); *send error* the
+    exception type that cut the write, else None."""
+    lines = ["%s %s HTTP/1.1" % (method, client.path), "Host: %s:%d" % (client.host, client.port)]
+    lines += ["%s: %s" % kv for kv in pairs]
+    lines.append("Content-Length: %d" % length)
+    head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+    send_error, data, closed = None, b"", False
+    with socket.create_connection((client.host, client.port), timeout=J_RAW_TIMEOUT_S) as sock:
+        try:
+            sock.sendall(head)
+            if body:
+                sock.sendall(body)
+        except OSError as exc:
+            send_error = type(exc).__name__
+        try:
+            closed, data = socket_closed_by_peer(sock, time.monotonic() + J_RAW_TIMEOUT_S)
+        except OSError as exc:
+            send_error = send_error or "recv " + type(exc).__name__
+    heads = J44_HEAD_RX.findall(data)
+    return (int(heads[0]) if heads else None), closed, send_error
+
+
+def j54_linger_bounds(suite, mod, mod_why):
+    """J54: the linger helper, driven in-process over a loopback TCP pair with
+    _HTTP_LINGER_BYTES / _HTTP_LINGER_S shrunk on the loaded module: a client
+    that never stops writing is cut at the byte cap, one that never writes and
+    never closes is cut at the wall deadline, one that closes ends it at once;
+    every cut leaves the client a FIN (the write side was shut first)."""
+    cid = "linger cut at byte cap / deadline"
+    if mod is None:
+        suite.record(GJ, cid, [mod_why])
+        return
+    cls = getattr(mod, J_HANDLER_CLASS, None)
+    linger = getattr(cls, "_linger", None)
+    missing = [n for n in ("_HTTP_LINGER_BYTES", "_HTTP_LINGER_S") if not hasattr(mod, n)]
+    if linger is None or missing:
+        suite.record(GJ, cid, ["no %s._linger / %s in the proxy"
+                               % (J_HANDLER_CLASS, ", ".join(missing) or "-")])
+        return
+    problems, lines = [], []
+    saved = (mod._HTTP_LINGER_BYTES, mod._HTTP_LINGER_S)
+    mod._HTTP_LINGER_BYTES, mod._HTTP_LINGER_S = J54_CAP, J54_DEADLINE_S
+    try:
+        for mode in ("cap", "deadline", "eof"):
+            lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            cli = srv = None
+            stop = threading.Event()
+            feeder = None
+            try:
+                lst.bind(("127.0.0.1", 0))
+                lst.listen(1)
+                cli = socket.create_connection(lst.getsockname(), timeout=J_RAW_TIMEOUT_S)
+                srv, _addr = lst.accept()
+
+                def feed():
+                    chunk, sent = b"x" * 65536, 0
+                    cli.settimeout(0.2)
+                    while not stop.is_set() and sent < J54_FEED:
+                        try:
+                            cli.sendall(chunk)
+                            sent += len(chunk)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            return
+
+                if mode == "cap":
+                    feeder = threading.Thread(target=feed, daemon=True)
+                    feeder.start()
+                elif mode == "eof":
+                    cli.shutdown(socket.SHUT_WR)
+                handler = types.SimpleNamespace(connection=srv, wfile=io.BytesIO())
+                t0 = time.monotonic()
+                drained = linger(handler)
+                took = time.monotonic() - t0
+                stop.set()
+                if feeder is not None:
+                    feeder.join(J54_SLACK_S + 1.0)
+                cli.settimeout(J54_SLACK_S)
+                try:
+                    fin = cli.recv(1) == b""
+                except OSError:
+                    fin = False
+                if not fin:
+                    problems.append("%s: the client saw no FIN after the linger" % mode)
+                if mode == "cap":
+                    if drained != J54_CAP or took >= J54_DEADLINE_S + J54_SLACK_S:
+                        problems.append("cap: drained %r in %.2fs, expected %d before the deadline"
+                                        % (drained, took, J54_CAP))
+                elif mode == "deadline":
+                    if drained != 0 or not J54_DEADLINE_S - 0.1 <= took < J54_DEADLINE_S + J54_SLACK_S:
+                        problems.append("deadline: drained %r in %.2fs, expected 0 at ~%gs"
+                                        % (drained, took, J54_DEADLINE_S))
+                elif drained != 0 or took >= J54_SLACK_S:
+                    problems.append("eof: drained %r in %.2fs, expected 0 at once" % (drained, took))
+                lines.append("%-12s: drained %r byte(s) in %.2fs, client FIN %s"
+                             % (mode, drained, took, fin))
+            except Exception as exc:  # noqa: BLE001 -- any raise is the case's finding
+                problems.append("%s: case raised %s: %s" % (mode, type(exc).__name__, exc))
+            finally:
+                stop.set()
+                for s in (cli, srv, lst):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+    finally:
+        mod._HTTP_LINGER_BYTES, mod._HTTP_LINGER_S = saved
+    lines.append("bounds      : _HTTP_LINGER_BYTES %d, _HTTP_LINGER_S %g (shrunk in-process; "
+                 "live %d, %g)" % (J54_CAP, J54_DEADLINE_S, saved[0], saved[1]))
+    suite.record(GJ, cid, problems, detail=lines)
+
+
+def j51_linger(suite, fixture_root, mod, mod_why):
+    """J51-J54: an authenticated refusal sent before the body was read (413,
+    415, 405) is followed by a lingering close -- the write side shut, the
+    unread body drained to EOF, a byte cap or a deadline -- so a client still
+    writing gets the status, not a reset; an Expect: 100-continue client is
+    answered at once; an unauthenticated refusal never lingers (J53); the
+    bounds hold (J54, in-process)."""
+    body = b"x" * J51_BODY
+
+    def pairs(client, token=True, extra=None):
+        return (list(client.headers(None, PROTOCOL_VERSION, token=token, extra=extra).items())
+                + [("Connection", "close")])
+
+    # J51 -- a client that writes the whole oversize body before it reads.
+    def j51(proxy, client):
+        rows = (("413", "POST", pairs(client), J51_ROUNDS),
+                ("415", "POST", pairs(client, extra={"content-type": "text/plain"}), J51_ROUNDS // 2),
+                ("405", "PUT", pairs(client), J51_ROUNDS // 2))
+        problems, got = [], []
+        for want, method, hdrs, rounds in rows:
+            seen = {}
+            for _i in range(rounds):
+                status, closed, send_error = linger_exchange(client, method, hdrs, len(body), body)
+                key = "%r/%s" % (status, send_error or "sent")
+                seen[key] = seen.get(key, 0) + 1
+                if status != int(want) or send_error or not closed:
+                    problems.append("%s: status %r, closed %s, send error %s"
+                                    % (want, status, closed, send_error))
+            got.append("%s x%d %s" % (want, rounds, seen))
+        return problems[:6], ["answers     : %s" % "; ".join(got),
+                              "body        : %d bytes written whole (cap %d)" % (len(body), J_MAX_BODY)]
+
+    # J52 -- Expect: 100-continue and no body: the final status at once.
+    def j52(proxy, client):
+        hdrs = pairs(client) + [("Expect", "100-continue")]
+        t0 = time.monotonic()
+        statuses, _data, closed, _sent = expect_exchange(client, hdrs, J51_BODY)
+        took = time.monotonic() - t0
+        problems = []
+        if statuses != [413] or not closed:
+            problems.append("response heads %r, closed %s, expected [413] and a close"
+                            % (statuses, closed))
+        if took >= J52_PROMPT_S:
+            problems.append("took %.2fs, expected under %gs" % (took, J52_PROMPT_S))
+        return problems, ["answer      : %r in %.2fs, closed %s" % (statuses, took, closed)]
+
+    # J53 -- an unauthenticated oversize POST: 401 and no reading. After the
+    # server's FIN the client keeps writing; a server that is gone answers with
+    # a reset, a lingering one would quietly drain it.
+    def j53(proxy, client):
+        hdrs = pairs(client, token="tf-wrong-" + secrets.token_urlsafe(24))
+        lines = ["POST %s HTTP/1.1" % client.path, "Host: %s:%d" % (client.host, client.port)]
+        lines += ["%s: %s" % kv for kv in hdrs]
+        lines.append("Content-Length: %d" % J51_BODY)
+        head = ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+        problems = []
+        with socket.create_connection((client.host, client.port), timeout=J_RAW_TIMEOUT_S) as sock:
+            t0 = time.monotonic()
+            sock.sendall(head)
+            closed, data = socket_closed_by_peer(sock, t0 + J52_PROMPT_S)
+            took = time.monotonic() - t0
+            heads = [int(m) for m in J44_HEAD_RX.findall(data)]
+            if heads != [401] or not closed:
+                problems.append("response heads %r, closed %s after %.2fs, expected [401] and a close"
+                                % (heads, closed, took))
+            time.sleep(0.2)
+            cut, sent = None, 0
+            sock.settimeout(0.2)
+            probe_end = time.monotonic() + J53_PROBE_S
+            while cut is None and time.monotonic() < probe_end:
+                try:
+                    sent += sock.send(b"x" * 1024)
+                except socket.timeout:
+                    continue
+                except OSError as exc:
+                    cut = type(exc).__name__
+                time.sleep(0.05)
+            if cut is None:
+                problems.append("the server kept accepting %d byte(s) for %gs after the 401: "
+                                "it lingered for an unauthenticated peer" % (sent, J53_PROBE_S))
+        return problems, ["answer      : %r in %.2fs; later write cut by %s after %d byte(s)"
+                          % (heads, took, cut, sent)]
+
+    http_session(suite, fixture_root, "j-linger", [
+        ("oversize body written whole -> status", j51),
+        ("100-continue refusal answered at once", j52),
+        ("unauthenticated refusal: no linger", j53),
+    ], extra_argv=("--max-body-bytes", J_MAX_BODY),
+        detail=["proxy       : --http --port 0 --max-body-bytes %d" % J_MAX_BODY])
+
+    j54_linger_bounds(suite, mod, mod_why)
 
 
 # ---------------------------------------------------------------------------
