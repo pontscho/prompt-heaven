@@ -600,3 +600,7 @@ An authenticated client that is refused and then neither stops writing nor close
 `mcp_proxy` went from 124 to 128 cases with J51-J54 (`tests/test_mcp_proxy.py:j51_linger`), run red first.
 
 llm-router's hand-written front refuses before the body in the same way; the same fix is being ported there.
+
+## Addendum (2026-11-30): The llm-router port landed (323b66c)
+
+The addendum above ends with the llm-router port in progress. It landed in 323b66c: the same bounds (64 MiB, 10 s total) and the same authenticated-only rule, plus no linger once the router is shutting down. It is recorded in ADR 0028.

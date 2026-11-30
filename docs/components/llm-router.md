@@ -11,8 +11,8 @@ sources:
   - tests/test_llm_router.py
   - tests/files/llm_router/README.md
 verified:
-  commit: 9d8cfa7
-  date: 2026-11-16
+  commit: 323b66c
+  date: 2026-11-30
 links:
   - 0028-route-by-model-translate-at-the-edge
   - mcp-proxy
@@ -110,7 +110,8 @@ models paths the query keys `limit`, `before_id`, `after_id`, `beta` and
 is a 400 `Scripts/llm-router.py:_RT_MODELS_QUERY_KEYS`. Every other method — `OPTIONS`
 and `HEAD` included, since there is no CORS — passes the same precheck and is
 then a 405 with `Allow: POST` on a messages or image path and `Allow: GET` on a
-models path `Scripts/llm-router.py:_refuse_405`.
+models path `Scripts/llm-router.py:_refuse_405`, ended by the lingering close
+described under Security.
 
 **The model list is the config.** `GET /v1/models` answers 200 with the
 Anthropic list shape — `data`, `has_more` (always `false`), `first_id`,
@@ -1498,6 +1499,34 @@ mcp-proxy's do `Scripts/llm-router.py:send_error`
 `Scripts/_mcp_httpfront.py:_HTTP_STDLIB_REFUSAL_HEADERS`. A 401
 or 403 is logged with the status and the peer address only.
 
+**The lingering close.** A refusal sent before the body is read closes the
+connection, and on its own that close came too early: a socket closed with
+request bytes still unread makes the kernel send an RST, which broke the write of
+a client still sending its body, so Node `fetch` (undici) saw EPIPE/ECONNRESET
+instead of the status (BrokenPipe on 19 of 19 tries when B36 was run red
+first). So the 405, the 415 and
+the 413 — the refusals sent after the bearer check passed but before the body is
+read `Scripts/llm-router.py:_post` `Scripts/llm-router.py:_refuse_405`
+`Scripts/llm-router.py:do_GET` — pass `linger=True` to
+`Scripts/llm-router.py:_refuse`, which then ends in a lingering close
+`Scripts/llm-router.py:_linger`: the router flushes, shuts its write side with
+`shutdown(SHUT_WR)` (the client gets the status and a FIN), then reads and
+discards until EOF, until `Scripts/llm-router.py:_HTTP_LINGER_BYTES` (64 MiB) or
+until `Scripts/llm-router.py:_HTTP_LINGER_S` (10 s, a TOTAL deadline and not a
+per-recv one), whichever comes first, and only then closes. It reads the socket
+directly, never `rfile`, and logs only the discarded byte count and an exception
+type. An `Expect: 100-continue` client gets its final status with no `100`,
+sends no body and closes, so its linger ends at once. The linger runs only when
+the call site asked for it, the connection authenticated (`_rt_authed`, set by
+`Scripts/llm-router.py:_precheck`) and the router is not shutting down
+(`closing` unset) `Scripts/llm-router.py:_refuse`: the pre-auth 400/401/403/404,
+the stdlib's own `send_error`, the 411 (there is no `Content-Length` to trust)
+and the 529 "router shutting down" (a drain would hold a handler thread while
+the router stops) close at once, so an unauthenticated peer can never make the
+router read. This is a port of [[mcp-proxy]]'s lingering close (`c699ee2`),
+hand-written in this host like the proxy's, not in the generated
+`_mcp_httpfront.py` region.
+
 **Outbound: SSRF policy.** The backend's host is resolved on every connect and
 **every** address it resolves to is vetted; one refused address refuses the hop
 `Scripts/llm-router.py:_rt_resolve`. Without `allow_private` only public
@@ -1656,8 +1685,9 @@ line, with a mistral translator's refusal of a non-JSON chunk named in
 `tests/test_llm_router.py:group_u`. K-U run before I and
 J, because I sweeps every log the run collected and J compares start-of-run
 snapshots `tests/test_llm_router.py:GROUP_ORDER`. Its case count is declared
-once, per group, in `tests/run.py:SUITES` (497 typed cases when this page was
-last verified, group M 33 and group V 16 of them), and checked against the run; the
+once, per group, in `tests/run.py:SUITES` (501 typed cases when this page was
+last verified, group B 39, group M 33 and group V 16 of them; B36-B39 moved it
+from 497), and checked against the run; the
 per-group detail is the suite's row in [[tests]], and the red-first record per
 group is ADR 0028's, its addendum included. The config twins of the flags are
 A51 (all eleven keys applied, absent keys giving the defaults), A52 (a flag
@@ -1673,7 +1703,16 @@ startup) and B35 (a `peer` listener shares every `_SHARED` attribute and keeps
 its own socket, connection cap, `loopback` and `active`)
 `tests/test_llm_router.py:group_b`. B33 and B34 bind `127.0.0.2` only where the
 host can (Linux); on macOS they exercise `127.0.0.1` alone and B34 fails on the
-unbindable second address instead of a held port.
+unbindable second address instead of a held port. B36-B39 pin the lingering
+close, all four run red first: an oversize body written whole before the client
+reads still gets its 413, 415 or 405 (a POST to a models path, a PUT) with no
+send error `tests/test_llm_router.py:gb_linger_exchange`, an
+`Expect: 100-continue` 413 is answered at once (B37), an unauthenticated
+oversize POST gets its 401 and is not drained (B38), and the byte cap, the
+deadline and EOF each end the drain with a FIN to the client, driven in-process
+with both constants shrunk (B39) `tests/test_llm_router.py:gb_linger_bounds`.
+No case drives the `do_GET` 405 (a GET or HEAD on a POST path) through the
+linger.
 
 **Images.** One case per layer, each in the group of the code it covers: the
 `vision` key's boolean rule (A50) `tests/test_llm_router.py:group_a`; the
@@ -1907,6 +1946,15 @@ read before relying on one of them. In brief:
 - **The pre-auth header bound is a mitigation** (CWE-770). A peer that
   reconnects as soon as it is cut can still keep every `--max-connections`
   slot busy, at one reconnect per slot every 5 s.
+- **The lingering close is bounded, not free** (CWE-770). An authenticated
+  client refused 413, 415 or 405 that then neither stops writing nor closes
+  holds a handler thread and a `--max-connections` slot for up to
+  `Scripts/llm-router.py:_HTTP_LINGER_S` (10 s) and can make the router read and
+  discard up to `Scripts/llm-router.py:_HTTP_LINGER_BYTES` (64 MiB); a GET or
+  HEAD client that ignores `Connection: close` after an authenticated 405 holds
+  its handler the same way. An unauthenticated peer cannot trigger it. A body
+  larger than the byte cap is closed as before, so its client can still miss
+  the status. The `do_GET` 405 linger site has no test of its own.
 - **The connection cap is per listener.** With several `--bind` addresses each
   listener has its own `--max-connections` semaphore, so the process can hold N
   times that many connections; per listener on purpose, so a flood on a LAN

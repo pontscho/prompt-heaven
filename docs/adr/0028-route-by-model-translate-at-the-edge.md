@@ -1573,3 +1573,20 @@ Best effort. The 413 is recovered only when the head is still readable after the
 ### Tests
 
 V16 (new): an upstream in the scripted peer's new `head_only` mode answers 413 on the head and closes while a 12 MiB body is being written - the client's 413 on chat and messages with the rule in the message and no upstream text; an early 500 and an early close with no answer stay the 502; a plain 413 after the whole body is relayed as 413; the log says `reason='upstream_413'` and carries no body or key; a clean request afterwards answers 200 `tests/test_llm_router.py:gv_v16`. V3 now expects the 32 MiB chat cap. The llm_router suite moved from 496 to 497 cases; the live count is declared once in `tests/run.py:SUITES`. The component page is [[llm-router]].
+
+## Addendum (2026-11-30): A lingering close after an authenticated pre-body refusal (323b66c)
+
+A 405, 415 or 413 sent after the bearer check and before the body was read used to close the socket with request bytes unread. The kernel's RST then broke the write of a client still sending its body: B36, run red first, saw BrokenPipe on 19 of 19 tries against the real router. Node fetch (undici) therefore reported EPIPE/ECONNRESET instead of the status. This is the defect mcp-proxy fixed in c699ee2 (ADR 0027, addendum of 2026-11-30). The router's front is a declared, adapted copy of the proxy's and the linger is hand-written in each host, not in the generated _mcp_httpfront.py region, so the fix was ported by hand. The body above and its addenda stay as written on their dates.
+
+### What it does
+- Those three refusals now pass linger=True to `Scripts/llm-router.py:_refuse`, at the POST 405, 415 and 413 sites in `Scripts/llm-router.py:_post`, in `Scripts/llm-router.py:_refuse_405` and at the 405 in `Scripts/llm-router.py:do_GET`. They end in `Scripts/llm-router.py:_linger`, which is Apache's lingering close. It flushes, calls `shutdown(SHUT_WR)`, then reads and discards until EOF, until `Scripts/llm-router.py:_HTTP_LINGER_BYTES` (64 MiB), or until the total deadline `Scripts/llm-router.py:_HTTP_LINGER_S` (10 s), and then closes normally. It reads the socket directly, never rfile. The log records only the discarded byte count and the exception type (ADR 0011).
+- It runs only when the call site asked for it, the connection authenticated (_rt_authed, set by `Scripts/llm-router.py:_precheck`) and the router is not shutting down. The pre-auth 400, 401, 403 and 404, send_error and the 411 (no Content-Length to trust) close at once, so an unauthenticated peer can never make the router read. The 529 "router shutting down" closes at once as well, as does a 405, 415 or 413 sent once closing is set, because a drain would hold a handler thread while the router stops.
+
+### Why this is still translate-at-the-edge
+It changes only how a refused connection is closed. Nothing routed, translated or relayed changes.
+
+### New declared limit (HTTP)
+An authenticated client that is refused and then neither stops writing nor closes holds a handler thread and a --max-connections slot for up to 10 s, and can make the router read and discard up to 64 MiB. A GET or HEAD client that ignores Connection: close after an authenticated 405 holds its handler the same way. Above 64 MiB the router closes as before, so a client sending a larger body can still miss the status. No test drives the do_GET 405 linger site.
+
+### Counts
+`llm_router` went from 497 to 501 cases (group B 35 to 39) with B36-B39 (`tests/test_llm_router.py:gb_linger_exchange`, `tests/test_llm_router.py:gb_linger_bounds`), run red first, and was measured green: 501 cases, 500 pass, 0 fail, 1 info.

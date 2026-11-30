@@ -10,7 +10,7 @@ sources:
   - tests/test_mcp_proxy.py
   - tests/files/mcp_proxy/tf_stub_child.py
 verified:
-  commit: c699ee2
+  commit: 323b66c
   date: 2026-11-30
 links:
   - 0027-the-proxy-relays-it-never-composes
@@ -318,9 +318,9 @@ malformed header line, 404, 403, 401), the stdlib's own `send_error` and the
 411 (there is no `Content-Length` to trust) close at once, so an
 unauthenticated peer can never make the proxy read. The lingering close is
 hand-written in this host, not in the generated `_mcp_httpfront.py` region:
-[[llm-router]] refuses before the body the same way and still closes at once
-`Scripts/llm-router.py:_refuse`; a port of the linger there is in progress and had not
-landed at c699ee2. `Expect: 100-continue` gets its interim
+[[llm-router]] refuses before the body the same way and carries its own
+hand-written port of the linger since `323b66c`, with the same bounds and the
+same authenticated-only rule `Scripts/llm-router.py:_linger`. `Expect: 100-continue` gets its interim
 `100 Continue` only after the bearer, Origin/Host, media type and body cap pass,
 just before the body is read, so a refused request gets its final status and no
 100 `Scripts/mcp-proxy.py:handle_expect_100`; any other `Expect` value is ignored.
