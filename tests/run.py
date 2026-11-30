@@ -1163,9 +1163,11 @@ SUITES = [
      "never injected, the idempotent fence transform, the claim race, no "
      "network import, and an end to end run against the real server and the "
      "stub hub", 88),
-    # TYPED: a fixed case table (A 55, B 35, C 16, D 17, E 15, F 31, G 24,
+    # TYPED: a fixed case table (A 55, B 39, C 16, D 17, E 15, F 31, G 24,
     # H 6 x 4 kinds + H7 + H8-H9 = 27, I 16, J 44, K 29, L 20, M 33, N 42,
-    # O 18, P 5, Q 18, R 14, S 5, T 13, U 4, V 16 = 497), so a count that moves is the alarm, not noise.
+    # O 18, P 5, Q 18, R 14, S 5, T 13, U 4, V 16 = 501; the lingering close
+    # after an authenticated pre-body refusal, mcp-proxy's J51-J54, added
+    # B36-B39, run RED first: 497 -> 501), so a count that moves is the alarm, not noise.
     ("llm_router", run_llm_router,
      "llm-router, the Anthropic Messages router: config refusals (0600, "
      "duplicate keys), bearer/Host/Origin/misplaced token, GET /v1/models, "
@@ -1179,8 +1181,9 @@ SUITES = [
      "streamed image answers (openai), advertised image sizes, "
      "the raw LLM relay (rawllm: /v1/chat/completions, /v1/embeddings, "
      "/v1/rerank and /v1/messages relayed untouched), "
+     "a lingering close after an authenticated 413/415/405, "
      "secret leaks, static rules, "
-     "hygiene", 497),
+     "hygiene", 501),
     # TYPED: a fixed case table (A 18, L 50, R 23, D 27, S 31, Q-sched 24,
     # Q-http 6, T 17, P 49, U 21, G 6, E2E 6 = 278), so a count that moves is
     # the alarm.

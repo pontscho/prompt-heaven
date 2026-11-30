@@ -381,6 +381,12 @@ _HTTP_HEADER_TIMEOUT_S = 10.0     # TOTAL bound on one request line + headers, a
 _HTTP_PREAUTH_TIMEOUT_S = 5.0
 _HTTP_SOCKET_TIMEOUT_S = 30.0     # per-recv socket timeout after auth
 _HTTP_BODY_TIMEOUT_S = 60.0       # TOTAL bound on reading one request body, after auth (V4)
+# Lingering close after an authenticated refusal sent before the body was read
+# (413/415/405, _RouterHandler._linger): the unread bytes drained and discarded
+# up to this many, within this TOTAL wall time, so the close is a FIN and not an
+# RST that destroys the status line for a client still writing (mcp-proxy's J51).
+_HTTP_LINGER_BYTES = 64 * 1024 * 1024
+_HTTP_LINGER_S = 10.0
 _TOKEN_MIN_LEN = 32               # minimum router bearer token length (characters)
 _TOKEN_MIN_DISTINCT = 8           # minimum distinct characters in the router bearer token (V1)
 _API_KEY_MIN_LEN = 16             # minimum backend api_key length (characters, V15)
@@ -9356,7 +9362,7 @@ class _RouterHandler(BaseHTTPRequestHandler):
         return _rt_error_body(err_type, message)
 
     def _refuse(self, status: int, err_type: Optional[str] = None, message: str = "",
-                extra_headers=()) -> None:
+                extra_headers=(), linger: bool = False) -> None:
         """Answer with the error envelope (_rt_err) and close: used for every
         response sent before the body is consumed, so unread body bytes are never
         parsed as the next request. A HEAD gets the head only (Content-Length: 0).
@@ -9369,6 +9375,19 @@ class _RouterHandler(BaseHTTPRequestHandler):
         reaches do_GET), and send_response_only writes no status line and no
         header for HTTP/0.9 -- only the body would go out. Every refusal is
         therefore sent with an HTTP/1.1 head.
+
+        *linger* (the 405, 415 and 413 sent after _precheck passed, and only
+        from those call sites): closing a socket with unread request bytes makes
+        the kernel send an RST, and a client still writing its body (Node
+        fetch/undici) then sees EPIPE/ECONNRESET instead of the status. Those
+        refusals end with _linger, the lingering close. It is honoured only once
+        this connection authenticated (_rt_authed, set by _precheck): an
+        unauthenticated peer must never make the router read (the 400/401/403/404
+        and send_error close at once). The 411 does not linger: there is no
+        Content-Length to trust. The 529 (router shutting down) does not linger
+        either: a drain would hold a handler thread while the router stops. For
+        the same reason a 405, 415 or 413 sent once `closing` is set closes at
+        once instead of lingering.
         """
         if getattr(self, "request_version", None) == "HTTP/0.9":
             self.request_version = "HTTP/1.1"
@@ -9389,6 +9408,37 @@ class _RouterHandler(BaseHTTPRequestHandler):
             log.warning("http refused status=%d peer=%s", status, self.client_address[0])
         else:
             log.debug("http refused status=%d", status)
+        if linger and self._rt_authed and not self.server.closing.is_set():
+            self._linger()
+
+    def _linger(self) -> int:
+        """The lingering close (Apache's pattern) after a refusal sent before
+        the body was read: flush, shut the write side (the client gets the
+        status and a FIN; an Expect: 100-continue client sends nothing and
+        closes, so this ends at once), then read and discard until EOF,
+        _HTTP_LINGER_BYTES or the TOTAL _HTTP_LINGER_S deadline, whichever is
+        first. The normal close follows. Any OSError or timeout just ends it.
+        Reads the socket directly, never self.rfile (the header reader's
+        deadline is off by now). Returns the number of bytes discarded; only
+        that count and an exception type are ever logged (ADR 0011)."""
+        sock = self.connection
+        drained = 0
+        deadline = time.monotonic() + _HTTP_LINGER_S
+        try:
+            self.wfile.flush()
+            sock.shutdown(socket.SHUT_WR)
+            while drained < _HTTP_LINGER_BYTES:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                sock.settimeout(left)
+                chunk = sock.recv(min(65536, _HTTP_LINGER_BYTES - drained))
+                if not chunk:
+                    break
+                drained += len(chunk)
+        except OSError as exc:   # socket.timeout included: the linger just ends
+            log.debug("http linger ended: %s after %d byte(s)", type(exc).__name__, drained)
+        return drained
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The stdlib's own refusals (400/414/431/501/505), as Anthropic envelopes
@@ -9602,10 +9652,11 @@ class _RouterHandler(BaseHTTPRequestHandler):
         if endpoint is None:
             return
         if endpoint in _RT_GET_ENDPOINTS:
-            self._refuse(405, message="method not allowed", extra_headers=[("Allow", "GET")])
+            self._refuse(405, message="method not allowed", extra_headers=[("Allow", "GET")], linger=True)
             return
         srv = self.server
         if srv.closing.is_set():
+            # No linger: a drain would hold this thread while the router stops (_refuse).
             self._refuse(529, message="router shutting down")
             return
         image = endpoint in _RT_IMAGE_ENDPOINTS
@@ -9615,7 +9666,7 @@ class _RouterHandler(BaseHTTPRequestHandler):
         if not ok or (ctype or "").split(";", 1)[0].strip().lower() not in media_types:
             # 415: this media type is not allowed on this endpoint. A multipart body with a missing
             # or malformed boundary is a body-level defect, a 400 from the image parser.
-            self._refuse(415, message="Content-Type must be %s" % " or ".join(media_types))
+            self._refuse(415, message="Content-Type must be %s" % " or ".join(media_types), linger=True)
             return
         # G-M1 DEFAULT: no chunked decoder until M1 shows a client sending it.
         if "Transfer-Encoding" in self.headers:
@@ -9629,7 +9680,7 @@ class _RouterHandler(BaseHTTPRequestHandler):
         # A raw-relay endpoint has its own cap (the endpoint is known from the path, the body not yet read);
         # /v1/messages and the image endpoints have no entry and keep the plain --body-limit.
         if length > min(_RT_RAW_BODY_CAPS.get(endpoint, srv.settings.body_limit), srv.settings.body_limit):
-            self._refuse(413, message="request body too large")
+            self._refuse(413, message="request body too large", linger=True)
             return
         # V37: the interim answer handle_expect_100 withheld, now that the
         # bearer and the framing passed (the stdlib's condition, minus its timing).
@@ -10186,7 +10237,7 @@ class _RouterHandler(BaseHTTPRequestHandler):
             endpoint = self._precheck()
             if endpoint:
                 allow = "GET" if endpoint in _RT_GET_ENDPOINTS else "POST"
-                self._refuse(405, message="method not allowed", extra_headers=[("Allow", allow)])
+                self._refuse(405, message="method not allowed", extra_headers=[("Allow", allow)], linger=True)
         except OSError:
             self._disconnected()
 
@@ -10241,7 +10292,7 @@ class _RouterHandler(BaseHTTPRequestHandler):
             if not endpoint:
                 return
             if endpoint not in _RT_GET_ENDPOINTS:
-                self._refuse(405, message="method not allowed", extra_headers=[("Allow", "POST")])
+                self._refuse(405, message="method not allowed", extra_headers=[("Allow", "POST")], linger=True)
                 return
             self._get_models(endpoint)
         except OSError:

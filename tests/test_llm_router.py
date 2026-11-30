@@ -40,7 +40,8 @@ Exit code 0 iff every non-informational case passes.
 Groups:
   A  config               -- load_config refusals and defaults, in-process and CLI (A50: route vision; A51-A54: listener keys)
   B  front                -- bind, auth, Host/Origin, framing refusals, caps, GET /v1/models
-                             (B32: a vision-false route refuses any image block with a 400)
+                             (B32: a vision-false route refuses any image block with a 400;
+                             B36-B39: the lingering close after an authenticated 413/415/405)
   C  outbound             -- address policy, TLS verification, upstream refusals
   D  passthrough          -- an Anthropic-compatible backend, relayed (D17: images unchanged)
   E  llamacpp             -- request and event quirks against a llama.cpp peer (E15: images unchanged)
@@ -84,6 +85,7 @@ import errno
 import fcntl
 import hashlib
 import http.client
+import io
 import ipaddress
 import json
 import logging
@@ -2591,6 +2593,10 @@ GB_CASES = (
     "bind list: every address answers",  # B33
     "one bind failure aborts startup",   # B34
     "peer listeners share the state",    # B35
+    "oversize body written whole",       # B36
+    "100-continue refusal at once",      # B37
+    "unauthenticated: no linger",        # B38
+    "linger cut at byte cap/deadline",   # B39
 )
 
 # "Accepted" in a B case means "not a front refusal" (plan section 8): the status
@@ -2638,6 +2644,16 @@ GB_NONFINITE = (("NaN", '"temperature": NaN'), ("Infinity", '"top_p": Infinity')
 GB_NAN_ANSWER = (b'{"id": "msg_tf_nan", "type": "message", "role": "assistant", "model": "tf-model", '
                  b'"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn", '
                  b'"stop_sequence": null, "usage": {"input_tokens": NaN, "output_tokens": 1}}')
+# B36-B39: the lingering close after an authenticated refusal sent before the body was read
+# (413, 415, 405; mcp-proxy's J51-J54).
+GB_LINGER_ROUNDS = 10            # B36: 413 rounds; the 415 row runs half, each of the two 405 rows a quarter
+GB_LINGER_PROMPT_S = 3.0         # B37/B38: a refusal with nothing to drain is over within this
+GB_LINGER_PROBE_S = 1.5          # B38: how long the client keeps writing after the server's FIN
+GB_LINGER_CAP = 256 * 1024       # B39: the shrunk _HTTP_LINGER_BYTES
+GB_LINGER_DEADLINE_S = 1.0       # B39: the shrunk _HTTP_LINGER_S
+GB_LINGER_SLACK_S = 1.0          # B39: a cut must land within the deadline + this
+GB_LINGER_FEED = 4 * 1024 * 1024  # B39: what the never-closing client offers (far over the cap)
+GB_HEAD_RX = re.compile(rb"HTTP/1\.[01] ([0-9]{3}) ")   # B36-B38: every response head's status
 
 # (label, status, body) of every front refusal group B provoked; B17 sweeps it.
 GB_ERROR_BODIES = []
@@ -3004,6 +3020,116 @@ def gb_body_trickle(client, bound, out):
     out.update(closed=closed, took=time.monotonic() - t0, sent=sent, data=data)
 
 
+def gb_linger_exchange(client, method, path, pairs, body):
+    """B36: (status, closed, send error) of one request whose head and WHOLE body
+    are written before any read -- a Node fetch/undici upload.  *status* is the
+    first response head's status (None if none arrived); *send error* the
+    exception type that cut the write, else None (copied from mcp-proxy's J51)."""
+    head = gb_request(client, method=method, path=path, pairs=pairs, length=len(body))
+    send_error, data, closed = None, b"", False
+    with socket.create_connection((client.host, client.port), timeout=RAW_TIMEOUT_S) as sock:
+        try:
+            sock.sendall(head)
+            if body:
+                sock.sendall(body)
+        except OSError as exc:
+            send_error = type(exc).__name__
+        try:
+            closed, data = socket_closed_by_peer(sock, time.monotonic() + RAW_TIMEOUT_S)
+        except OSError as exc:
+            send_error = send_error or "recv " + type(exc).__name__
+    heads = GB_HEAD_RX.findall(data)
+    return (int(heads[0]) if heads else None), closed, send_error
+
+
+def gb_linger_bounds(mod, mod_why):
+    """B39: the linger helper, driven in-process over a loopback TCP pair with
+    _HTTP_LINGER_BYTES / _HTTP_LINGER_S shrunk on the loaded module: a client
+    that never stops writing is cut at the byte cap, one that never writes and
+    never closes is cut at the wall deadline, one that closes ends it at once;
+    every cut leaves the client a FIN (the write side was shut first)."""
+    if mod is None:
+        return [mod_why], []
+    cls = getattr(mod, "_RouterHandler", None)
+    linger = getattr(cls, "_linger", None)
+    missing = [n for n in ("_HTTP_LINGER_BYTES", "_HTTP_LINGER_S") if not hasattr(mod, n)]
+    if linger is None or missing:
+        return ["no _RouterHandler._linger / %s in the router" % (", ".join(missing) or "-")], []
+    problems, lines = [], []
+    saved = (mod._HTTP_LINGER_BYTES, mod._HTTP_LINGER_S)
+    mod._HTTP_LINGER_BYTES, mod._HTTP_LINGER_S = GB_LINGER_CAP, GB_LINGER_DEADLINE_S
+    try:
+        for mode in ("cap", "deadline", "eof"):
+            lst = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            cli = srv = None
+            stop = threading.Event()
+            feeder = None
+            try:
+                lst.bind(("127.0.0.1", 0))
+                lst.listen(1)
+                cli = socket.create_connection(lst.getsockname(), timeout=RAW_TIMEOUT_S)
+                srv, _addr = lst.accept()
+
+                def feed(cli=cli, stop=stop):
+                    chunk, sent = b"x" * 65536, 0
+                    cli.settimeout(0.2)
+                    while not stop.is_set() and sent < GB_LINGER_FEED:
+                        try:
+                            cli.sendall(chunk)
+                            sent += len(chunk)
+                        except socket.timeout:
+                            continue
+                        except OSError:
+                            return
+
+                if mode == "cap":
+                    feeder = threading.Thread(target=feed, name="tf-linger-feed", daemon=True)
+                    feeder.start()
+                elif mode == "eof":
+                    cli.shutdown(socket.SHUT_WR)
+                handler = types.SimpleNamespace(connection=srv, wfile=io.BytesIO())
+                t0 = time.monotonic()
+                drained = linger(handler)
+                took = time.monotonic() - t0
+                stop.set()
+                if feeder is not None:
+                    feeder.join(GB_LINGER_SLACK_S + 1.0)
+                cli.settimeout(GB_LINGER_SLACK_S)
+                try:
+                    fin = cli.recv(1) == b""
+                except OSError:
+                    fin = False
+                if not fin:
+                    problems.append("%s: the client saw no FIN after the linger" % mode)
+                if mode == "cap":
+                    if drained != GB_LINGER_CAP or took >= GB_LINGER_DEADLINE_S + GB_LINGER_SLACK_S:
+                        problems.append("cap: drained %r in %.2fs, expected %d before the deadline"
+                                        % (drained, took, GB_LINGER_CAP))
+                elif mode == "deadline":
+                    if drained != 0 or not (GB_LINGER_DEADLINE_S - 0.1 <= took
+                                            < GB_LINGER_DEADLINE_S + GB_LINGER_SLACK_S):
+                        problems.append("deadline: drained %r in %.2fs, expected 0 at ~%gs"
+                                        % (drained, took, GB_LINGER_DEADLINE_S))
+                elif drained != 0 or took >= GB_LINGER_SLACK_S:
+                    problems.append("eof: drained %r in %.2fs, expected 0 at once" % (drained, took))
+                lines.append("%-12s: drained %r byte(s) in %.2fs, client FIN %s" % (mode, drained, took, fin))
+            except Exception as exc:  # noqa: BLE001 -- any raise is the case's finding
+                problems.append("%s: case raised %s: %s" % (mode, type(exc).__name__, exc))
+            finally:
+                stop.set()
+                for s in (cli, srv, lst):
+                    if s is not None:
+                        try:
+                            s.close()
+                        except OSError:
+                            pass
+    finally:
+        mod._HTTP_LINGER_BYTES, mod._HTTP_LINGER_S = saved
+    lines.append("bounds      : _HTTP_LINGER_BYTES %d, _HTTP_LINGER_S %g (shrunk in-process; live %d, %g)"
+                 % (GB_LINGER_CAP, GB_LINGER_DEADLINE_S, saved[0], saved[1]))
+    return problems, lines
+
+
 def group_b(suite, fixture_root):
     """B. the HTTP front: bearer auth, Host/Origin, the misplaced token, framing
     refusals, the stdlib's own refusals, the ready file, bind-first and the cap.
@@ -3015,6 +3141,10 @@ def group_b(suite, fixture_root):
     (its own router with --max-connections 1), B25-B28 (a second router on the
     same peer whose routes carry display_name), B29 (a router with no
     routes) and B31 (a router whose routes carry token limits).  The models cases also assert that the peer is never contacted.
+    B36-B38 drive the lingering close on the shared router (an authenticated 413/415/405
+    sent before the body was read reaches a client writing its whole body; an Expect
+    client is answered at once; an unauthenticated 401 never lingers); B39 drives
+    _RouterHandler._linger in-process with its byte cap and deadline shrunk.
     Every front refusal must be an
     Anthropic envelope of KD-14's type with Connection: close; "accepted" means
     "not a front refusal" and never pins the status behind the front.  A router
@@ -4110,6 +4240,85 @@ def group_b(suite, fixture_root):
             return problems, ["shared      : %s" % ", ".join(mod._RouterHttpServer._SHARED),
                               "per listener: socket, conn_sem, loopback, active"]
 
+        def b36():
+            # A client that writes the whole oversize body before it reads (Node fetch/undici):
+            # the 413, 415 and 405 sent before the body was read must reach it, not a reset.
+            body = b"x" * (GB_BODY_LIMIT + 1)
+            rows = (("413", "POST", None, gb_auth_pairs(client), GB_LINGER_ROUNDS),
+                    ("415", "POST", None, gb_auth_pairs(client, "text/plain"), GB_LINGER_ROUNDS // 2),
+                    ("405", "POST", GB_MODELS_PATH, gb_auth_pairs(client), GB_LINGER_ROUNDS // 4),
+                    ("405", "PUT", None, gb_auth_pairs(client), GB_LINGER_ROUNDS // 4))
+            problems, got = [], []
+            for want, method, path, pairs, rounds in rows:
+                seen = {}
+                for _i in range(rounds):
+                    status, closed, send_error = gb_linger_exchange(client, method, path, pairs, body)
+                    key = "%r/%s" % (status, send_error or "sent")
+                    seen[key] = seen.get(key, 0) + 1
+                    if status != int(want) or send_error or not closed:
+                        problems.append("%s %s %s: status %r, closed %s, send error %s"
+                                        % (want, method, path or client.path, status, closed, send_error))
+                got.append("%s %s x%d %s" % (want, method, rounds, seen))
+            problems += gb_control(client)
+            return problems[:8], ["answers     : %s" % "; ".join(got),
+                                  "body        : %d bytes written whole (--body-limit %d)"
+                                  % (len(body), GB_BODY_LIMIT)]
+
+        def b37():
+            # Expect: 100-continue and no body: the final status at once, no linger wait.
+            request = gb_request(client, pairs=gb_auth_pairs(client) + [("Expect", "100-continue")],
+                                 length=GB_BODY_LIMIT + 1)
+            t0 = time.monotonic()
+            with socket.create_connection((client.host, client.port), timeout=RAW_TIMEOUT_S) as sock:
+                sock.sendall(request)
+                closed, data = socket_closed_by_peer(sock, t0 + GB_LINGER_PROMPT_S)
+            took = time.monotonic() - t0
+            statuses = [int(m) for m in GB_HEAD_RX.findall(data)]
+            problems = []
+            if statuses != [413] or not closed:
+                problems.append("response heads %r, closed %s, expected [413] and a close" % (statuses, closed))
+            if took >= GB_LINGER_PROMPT_S:
+                problems.append("took %.2fs, expected under %gs" % (took, GB_LINGER_PROMPT_S))
+            return problems, ["answer      : %r in %.2fs, closed %s" % (statuses, took, closed)]
+
+        def b38():
+            # An unauthenticated oversize POST: 401 and no reading.  After the server's FIN
+            # the client keeps writing; a server that is gone answers with a reset, a
+            # lingering one would quietly drain it.
+            pairs = [("Authorization", "Bearer tf-wrong-" + secrets.token_urlsafe(24)),
+                     ("Content-Type", "application/json"), ("Connection", "close")]
+            request = gb_request(client, pairs=pairs, length=GB_BODY_LIMIT + 1)
+            problems = []
+            with socket.create_connection((client.host, client.port), timeout=RAW_TIMEOUT_S) as sock:
+                t0 = time.monotonic()
+                sock.sendall(request)
+                closed, data = socket_closed_by_peer(sock, t0 + GB_LINGER_PROMPT_S)
+                took = time.monotonic() - t0
+                heads = [int(m) for m in GB_HEAD_RX.findall(data)]
+                if heads != [401] or not closed:
+                    problems.append("response heads %r, closed %s after %.2fs, expected [401] and a close"
+                                    % (heads, closed, took))
+                time.sleep(0.2)
+                cut, sent = None, 0
+                sock.settimeout(0.2)
+                probe_end = time.monotonic() + GB_LINGER_PROBE_S
+                while cut is None and time.monotonic() < probe_end:
+                    try:
+                        sent += sock.send(b"x" * 1024)
+                    except socket.timeout:
+                        continue
+                    except OSError as exc:
+                        cut = type(exc).__name__
+                    time.sleep(0.05)
+                if cut is None:
+                    problems.append("the router kept accepting %d byte(s) for %gs after the 401: "
+                                    "it lingered for an unauthenticated peer" % (sent, GB_LINGER_PROBE_S))
+            return problems, ["answer      : %r in %.2fs; later write cut by %s after %d byte(s)"
+                              % (heads, took, cut, sent)]
+
+        def b39():
+            return gb_linger_bounds(mod, mod_why)
+
         cases = [(GB_CASES[0], live(b1)), (GB_CASES[1], live(b2)), (GB_CASES[2], live(b3)),
                  (GB_CASES[3], live(b4)), (GB_CASES[4], live(b5)), (GB_CASES[5], live(b6)),
                  (GB_CASES[6], live(b7)), (GB_CASES[7], live(b8)), (GB_CASES[8], live(b9)),
@@ -4122,6 +4331,8 @@ def group_b(suite, fixture_root):
                  (GB_CASES[26], live_models(b27)), (GB_CASES[27], live_models(b28)),
                  (GB_CASES[28], b29), (GB_CASES[29], live(b30)), (GB_CASES[30], b31),
                  (GB_CASES[31], b32), (GB_CASES[32], b33), (GB_CASES[33], b34), (GB_CASES[34], b35),
+                 (GB_CASES[35], live(b36)), (GB_CASES[36], live(b37)), (GB_CASES[37], live(b38)),
+                 (GB_CASES[38], b39),
                  (GB_CASES[16], live(b17))]   # last: it sweeps every error body the others provoked
         for cid, fn in cases:
             try:
