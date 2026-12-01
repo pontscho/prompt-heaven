@@ -817,10 +817,11 @@ SUITES = [
      "prerequisites, a required-missing key or an ${env.X} no layer defines "
      "refuses the target before any command runs, and a cwd inside another "
      "forge project is refused before anything runs", 36),
-    # TYPED: 5 rules x 9 hosts + 1 judged-keys + 5 control + 2 hygiene. A
-    # host that learns to refuse an unknown parameter without a row here IS
-    # the defect, so a count that moves when that roster moves is the alarm
-    # working.
+    # TYPED: 5 rules x 9 hosts + 1 judged-keys + 1 unconfigured + 5 control
+    # + 2 hygiene. A host that learns to refuse an unknown parameter without a
+    # row here IS the defect, so a count that moves when that roster moves is
+    # the alarm working. The unconfigured case took the count 53 -> 54, run
+    # RED first (12 of 12 jenkins functions answered a TypeError from _err).
     ("param_contract", run_param_contract,
      "the accepted-parameter tables of the nine hosts that learned to refuse "
      "an unknown key: every callable function has a row, every key a handler "
@@ -828,7 +829,8 @@ SUITES = [
      "accepted goes unread, every parameter the host's skill and tool "
      "description name is accepted, every alias lands on an accepted key, "
      "and jenkins' injected project-scope job_path is never what is judged "
-     "-- each rule proven to fire on a planted defect", 53),
+     "-- each rule proven to fire on a planted defect -- and an unconfigured "
+     "jenkins answers its configuration error from every function", 54),
     ("py_deps", run_py_deps,
      "pure Python 3.9 + stdlib: every non-stdlib import allowlisted and "
      "find_spec-guarded (never except ImportError), no removed stdlib module, "

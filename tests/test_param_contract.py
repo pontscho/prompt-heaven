@@ -42,7 +42,9 @@ indistinguishable from a clean tree.
 Groups:
   A  per host: R0..R4
   B  the dispatcher judges the caller's keys: mcp-jenkins' project scope adds
-     a job_path, and that injected key must never be what gets refused
+     a job_path, and that injected key must never be what gets refused;
+     and with no Jenkins configured, every function answers the
+     configuration error rather than a TypeError from `_err`
   C  controls -- each rule fires on a planted defect, and stays silent on a
      correct synthetic host
   D  hygiene
@@ -829,6 +831,51 @@ def group_judged_keys(suite):
                  detail=["with JENKINS_PROJECT set, the injected job_path is not the caller's"])
 
 
+def group_unconfigured(suite):
+    """The case above drives handlers with NO Jenkins configured, and for as
+    long as mcp-jenkins existed every one of them crashed there unseen:
+    _require_config passed the prose as `message=` to `_err(message, **extra)`,
+    whose own first parameter is `message`, so the call raised TypeError, the
+    dispatcher's last-resort guard logged a traceback and answered
+    "TypeError: _err() got multiple values for argument 'message'" -- and that
+    case only asks whether the answer says "Unknown params". This one asks what
+    the answer IS: every non-status function, unconfigured, must answer the
+    configuration error with its `message` prose beside `error`, flagged as an
+    error, and never a TypeError. In-process, nothing reaches the network."""
+    problems = []
+    try:
+        mod = H.load_module_from_path("param_contract_jenkins_unconfigured",
+                                      H.repo_path("Scripts", "mcp-jenkins.py"))
+        cfg = mod.JenkinsConfig
+        saved = (cfg.endpoint, cfg.username, cfg.token, cfg.project)
+        cfg.endpoint = cfg.username = cfg.token = cfg.project = None
+        try:
+            functions = sorted(set(mod.ACCEPTED_PARAMS) - {"status"})
+            for function in functions:
+                reply = mod.handle_jenkins_call({"function": function, "params": {}}) or {}
+                payload = reply.get("__payload__") or {}
+                text = reply.get("__raw_text__", "")
+                if payload.get("error") != "Jenkins access not available":
+                    problems.append("%s: error is %r, not the configuration error"
+                                    % (function, payload.get("error")))
+                if "JENKINS_ENDPOINT" not in str(payload.get("message", "")):
+                    problems.append("%s: no `message` prose naming the variables: %r"
+                                    % (function, payload))
+                if not mod._is_error(payload):
+                    problems.append("%s: not flagged as an error" % function)
+                if "TypeError" in text:
+                    problems.append("%s: answered %s" % (function, text[:160]))
+            if not functions:
+                problems.append("no function to drive: ACCEPTED_PARAMS is empty")
+        finally:
+            cfg.endpoint, cfg.username, cfg.token, cfg.project = saved
+    except Exception as exc:  # noqa: BLE001 -- recorded as the finding
+        problems.append("raised %s: %s" % (type(exc).__name__, exc))
+    suite.record("B", "jenkins-unconfigured-answers-config-error", problems,
+                 detail=["with no Jenkins configured, every function answers the "
+                         "configuration error, its `message` prose kept beside `error`"])
+
+
 # ---------------------------------------------------------------------------
 # Group D -- hygiene
 # ---------------------------------------------------------------------------
@@ -857,6 +904,7 @@ def run(opts=None):
     for row in HOSTS:
         check_host(suite, row)
     group_judged_keys(suite)
+    group_unconfigured(suite)
     group_controls(suite)
     group_hygiene(suite, before, pyc_before)
     suite.print_summary()

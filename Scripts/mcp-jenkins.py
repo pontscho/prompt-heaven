@@ -933,11 +933,17 @@ def _ok(payload: dict, render: Optional[Callable[..., str]] = None,
     return {"__payload__": payload, "__render__": render, "__bias__": bias}
 
 
-def _err(message: str, **extra) -> dict:
+def _err(message: str, /, **extra) -> dict:
     """A failure with no view of its own — `error` first, `_render_error` after.
 
     Carries no error sentinel: the `error` key it always sets IS the sentinel,
     and one that `_is_error` reads on payloads this function never touched.
+
+    `message` is POSITIONAL-ONLY because `message` is also a payload key: one
+    of the `_ERROR_PROSE_KEYS` `_render_error` prints in italics. With an
+    ordinary parameter `_require_config`'s `_err(..., message=...)` raised
+    TypeError on every unconfigured call, so the configuration error was never
+    once answered — the last-resort guard answered the TypeError instead.
     """
     payload = {"error": message}
     payload.update(extra)
