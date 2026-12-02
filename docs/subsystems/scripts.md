@@ -50,6 +50,7 @@ links:
   - mcp-gd
   - 0036-own-code-not-a-remote-server
   - mcp-messagebox
+  - 0040-a-worktree-is-a-per-call-root
 ---
 
 # Scripts & MCP Servers
@@ -253,7 +254,7 @@ loop became thirteen in the first place.
 | Script | Server | Domain |
 |--------|--------|--------|
 | `Scripts/mcp-purity.py` | mcp-purity | File ops: list, search, read, write; `clang_tidy`; clangd / luals semantic navigation only under `--clangd` / `--luals` |
-| `Scripts/mcp-forge.py` | mcp-forge | `project-forge.yaml` build targets; `params.project_root` on any function moves one call to a git worktree exactly one level under the served root's `.claude/worktrees/` (a `.git` regular file, no symlink, no `..`), held in a per-call local so the served root is never rebound `Scripts/mcp-forge.py:_select_project_root` `Scripts/mcp-forge.py:handle_forge_call` |
+| `Scripts/mcp-forge.py` | mcp-forge | `project-forge.yaml` build targets; `params.project_root` on any function moves one call to a git worktree exactly one level under the served root's `.claude/worktrees/` (a `.git` regular file, no symlink, no `..`), held in a per-call local so the served root is never rebound `Scripts/mcp-forge.py:_select_project_root` `Scripts/mcp-forge.py:handle_forge_call` ([[0040-a-worktree-is-a-per-call-root]]) |
 | `Scripts/mcp-git.py` | mcp-git | Git operations |
 | `Scripts/mcp-lldb.py` | mcp-lldb | LLDB debugger integration |
 | `Scripts/mcp-context7.py` | mcp-context7 | Context7 documentation lookup |
