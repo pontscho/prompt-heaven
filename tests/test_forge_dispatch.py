@@ -51,6 +51,9 @@ Groups:
   D  env_schema applies to build and clean targets and prerequisites
   E  an undefined ${env.X} is refused, never expanded to ""
   F  a cwd inside another forge project is refused
+  G  params.project_root moves one call to a worktree of the served root
+     (<root>/.claude/worktrees/<name>) or is refused, nothing run
+  H  with a subdirectory --config the foreign-cwd walk probes its full path
   C  hygiene
 """
 
@@ -621,6 +624,485 @@ def group_f(suite, mod, ws):
 
 
 # ---------------------------------------------------------------------------
+# Group G -- params.project_root: a worktree of the served root, per call
+# ---------------------------------------------------------------------------
+#
+# A minion in a Claude Code worktree (<served>/.claude/worktrees/<name>) must
+# build THAT tree with THAT tree's descriptor.  The served root and the worktree
+# each carry a descriptor whose commands write a DIFFERENT marker, so a case
+# reads which descriptor ran from the file system, never from the reply alone.
+
+YAML_G_SERVED = (
+    "version: 1\n"
+    "build:\n"
+    "  where:\n"
+    "    commands:\n"
+    "      - \"touch served_ran.txt\"\n"
+    "  servedonly:\n"
+    "    commands:\n"
+    "      - \"true\"\n"
+)
+
+YAML_G_WT = (
+    "version: 1\n"
+    "build:\n"
+    "  where:\n"
+    "    commands:\n"
+    "      - \"touch wt_ran.txt\"\n"
+    "  rel:\n"
+    "    commands:\n"
+    "      - \"touch rel_ran.txt\"\n"
+    "  wtonly:\n"
+    "    description: \"only the worktree has me\"\n"
+    "    commands:\n"
+    "      - \"true\"\n"
+    "test:\n"
+    "  twhere:\n"
+    "    requires: [where]\n"
+    "    commands:\n"
+    "      - \"touch wt_test_ran.txt\"\n"
+)
+
+GIT_FILE = "gitdir: /nonexistent/.git/worktrees/x\n"
+
+
+def _g_markers(dirs):
+    """Every marker file any descriptor's command could have written."""
+    found = []
+    for d in dirs:
+        for marker in ("served_ran.txt", "wt_ran.txt", "rel_ran.txt",
+                       "wt_test_ran.txt"):
+            if os.path.exists(os.path.join(d, marker)):
+                found.append(os.path.join(d, marker))
+    return found
+
+
+def _g_clear(dirs):
+    for path in _g_markers(dirs):
+        os.unlink(path)
+
+
+def group_g(suite, mod, ws):
+    """params.project_root names a worktree of the served root, or is refused."""
+    root = ws.subdir("gserved")
+    ws.write_text(os.path.join("gserved", CFG), YAML_G_SERVED)
+    wtdir = ws.subdir("gserved", ".claude", "worktrees")
+    wt = ws.subdir("gserved", ".claude", "worktrees", "wt1")
+    ws.write_text(os.path.join("gserved", ".claude", "worktrees", "wt1", ".git"),
+                  GIT_FILE)
+    ws.write_text(os.path.join("gserved", ".claude", "worktrees", "wt1", CFG),
+                  YAML_G_WT)
+    wt_sub = ws.subdir("gserved", ".claude", "worktrees", "wt1", "sub")
+    # Every bad candidate is otherwise a perfect worktree: its own descriptor
+    # and (unless the case is about it) a .git file, so only the named rule
+    # can be what refuses it.
+    bad = {}
+
+    def fake_worktree(*parts, git="file"):
+        d = ws.subdir(*parts)
+        ws.write_text(os.path.join(*(parts + (CFG,))), YAML_G_WT)
+        if git == "file":
+            ws.write_text(os.path.join(*(parts + (".git",))), GIT_FILE)
+        elif git == "dir":
+            ws.subdir(*(parts + (".git",)))
+        elif git == "link":
+            target = ws.write_text(os.path.join(*(parts + ("gitfile",))),
+                                   GIT_FILE)
+            os.symlink(target, os.path.join(d, ".git"))
+        return d
+
+    bad["nested"] = fake_worktree("gserved", ".claude", "worktrees", "wt1",
+                                  "nested")
+    bad["outside"] = fake_worktree("gserved", "elsewhere")
+    bad["gitdir"] = fake_worktree("gserved", ".claude", "worktrees", "clone",
+                                  git="dir")
+    bad["nogit"] = fake_worktree("gserved", ".claude", "worktrees", "plain",
+                                 git=None)
+    bad["gitlink"] = fake_worktree("gserved", ".claude", "worktrees", "gitlink",
+                                   git="link")
+    link = os.path.join(wtdir, "link")
+    os.symlink(wt, link)
+    bad["symlink"] = link
+    bad["notadir"] = ws.write_text(
+        os.path.join("gserved", ".claude", "worktrees", "afile"), "x")
+    bad["worktrees-dir"] = wtdir
+    bad["missing"] = os.path.join(wtdir, "nosuch")
+    # F2: a perfect worktree whose DESCRIPTOR is a symlink to the served one.
+    bad["cfglink"] = fake_worktree("gserved", ".claude", "worktrees", "cfglink")
+    os.unlink(os.path.join(bad["cfglink"], CFG))
+    os.symlink(os.path.join(root, CFG), os.path.join(bad["cfglink"], CFG))
+    # F6: a newline in the resolved path must not break the one-line refusal.
+    bad["newline"] = fake_worktree("gserved", "nl\nname")
+    # The symlink is left out: it IS wt, so wt's markers would count twice.
+    every_dir = [root, wt, wt_sub] + [p for p in bad.values()
+                                      if os.path.isdir(p)
+                                      and not os.path.islink(p)]
+    # Values that are not a directory of their own (kept out of every_dir).
+    # F7: a `..` component is refused outright, even one that lands on wt1.
+    bad["dotdot"] = os.path.join(".claude", "worktrees", "wt1", "sub", "..")
+    # F9: a NUL byte makes realpath raise on Python 3.13+.
+    bad["nul"] = os.path.join(wtdir, "wt1\x00x")
+
+    def call(function, params, cfg=CFG):
+        args = {"function": function} if function is not None else {}
+        if params is not None:
+            args["params"] = params
+        try:
+            reply = mod.handle_forge_call(args, root, cfg)
+        except Exception as exc:  # noqa: BLE001 -- recorded as the finding
+            reply = {"__raw_text__": "EXCEPTION %s: %s"
+                                     % (type(exc).__name__, exc)}
+        return reply, reply_text(reply)
+
+    # --- accepted: the worktree's own descriptor runs, in the worktree ----
+    _g_clear(every_dir)
+    reply, text = call("build", {"targets": ["where"], "project_root": wt})
+    problems = []
+    if "error" in reply or not os.path.exists(os.path.join(wt, "wt_ran.txt")):
+        problems.append("the worktree's own `where` did not run in it: %s"
+                        % text[:200])
+    stray = [p for p in _g_markers(every_dir)
+             if p != os.path.join(wt, "wt_ran.txt")]
+    if stray:
+        problems.append("a marker landed elsewhere: %s" % stray)
+    suite.record("G", "worktree-runs-its-own-descriptor", problems,
+                 detail=["absolute project_root; the served root's `where` "
+                         "writes served_ran.txt, the worktree's wt_ran.txt"],
+                 text=text, showable=True)
+
+    _g_clear(every_dir)
+    reply, text = call("build", {"targets": ["rel"],
+                                 "project_root": ".claude/worktrees/wt1"})
+    suite.record("G", "root-relative-value-is-the-worktree",
+                 [] if "error" not in reply
+                 and os.path.exists(os.path.join(wt, "rel_ran.txt")) else
+                 ["a root-relative project_root did not run the worktree's "
+                  "`rel` in it: %s" % text[:200]],
+                 detail=["DECISION: a relative value is joined to the served "
+                         "root, never to the process cwd"],
+                 text=text, showable=True)
+
+    _g_clear(every_dir)
+    reply, text = call("test", {"targets": ["twhere"], "project_root": wt})
+    suite.record("G", "worktree-test-runs-its-own-prerequisite",
+                 [] if "error" not in reply
+                 and os.path.exists(os.path.join(wt, "wt_ran.txt"))
+                 and os.path.exists(os.path.join(wt, "wt_test_ran.txt")) else
+                 ["the worktree's test and its requires: did not both run in "
+                  "the worktree: %s" % text[:200]],
+                 text=text, showable=True)
+
+    _g_clear(every_dir)
+    reply, text = call("build", {"targets": ["where"], "project_root": wt,
+                                 "cwd": "sub"})
+    suite.record("G", "relative-cwd-resolves-inside-the-worktree",
+                 [] if "error" not in reply
+                 and os.path.exists(os.path.join(wt_sub, "wt_ran.txt")) else
+                 ["cwd=sub did not run in %s: %s" % (wt_sub, text[:200])],
+                 text=text, showable=True)
+
+    _g_clear(every_dir)
+    reply, text = call("build", {"targets": ["where"], "project_root": wt,
+                                 "cwd": root})
+    problems = []
+    if "error" not in reply:
+        problems.append("a cwd back into the served root was accepted: %s"
+                        % text[:200])
+    elif os.path.realpath(os.path.join(root, CFG)) not in text:
+        problems.append("the refusal does not name the served root's "
+                        "descriptor: %s" % text[:240])
+    if _g_markers(every_dir):
+        problems.append("something RAN: %s" % _g_markers(every_dir))
+    suite.record("G", "cwd-back-into-served-root-is-refused", problems,
+                 detail=["inside the worktree, the served root is the foreign "
+                         "project"], text=text, showable=True)
+
+    # --- refused: one clear line naming the rule, nothing runs -------------
+    # (key, why, a word the refusal must also carry -- the rule it names)
+    for key, why, word in (
+            ("nested", "two levels below .claude/worktrees/", None),
+            ("outside", "a .git-file tree outside .claude/worktrees/", None),
+            ("gitdir", ".git is a directory: a clone, not a worktree", None),
+            ("nogit", "no .git at all", None),
+            ("gitlink", ".git is a symlink to a file", None),
+            ("symlink", "the final component is a symlink to a valid "
+                        "worktree", None),
+            ("notadir", "a regular file under .claude/worktrees/", None),
+            ("worktrees-dir", "the .claude/worktrees directory itself", None),
+            ("missing", "a name under .claude/worktrees/ that does not "
+                        "exist", None),
+            ("cfglink", "F2: the worktree's descriptor is a symlink to the "
+                        "served root's", "descriptor"),
+            ("newline", "F6: a newline in the resolved path is echoed "
+                        "escaped, so the refusal stays one line", None),
+            ("dotdot", "F7: a `..` component is refused outright, even one "
+                       "that resolves to a valid worktree", "'..'"),
+            ("nul", "F9: a NUL byte is refused by name, never a ValueError "
+                    "out of realpath", "NUL")):
+        value = bad[key]
+        _g_clear(every_dir)
+        problems = []
+        for function in ("build", "list", "status", None):
+            params = {"project_root": value}
+            if function == "build":
+                params["targets"] = ["where"]
+            reply, text = call(function, params)
+            if "error" not in reply:
+                problems.append("%s: accepted: %s"
+                                % (function or "empty", text[:160]))
+            elif ("project_root" not in text
+                  or ".claude/worktrees" not in text
+                  or "\n" in text.strip()
+                  or (word is not None and word not in text)):
+                problems.append("%s: the refusal is not one line naming "
+                                "project_root, the .claude/worktrees/ rule%s: "
+                                "%r" % (function or "empty",
+                                        " and %r" % word if word else "",
+                                        text[:240]))
+        if _g_markers(every_dir):
+            problems.append("something RAN: %s" % _g_markers(every_dir))
+        suite.record("G", "refused-%s" % key, problems,
+                     detail=[why, "build, list, status and the empty call "
+                                  "are each refused"],
+                     text=text, showable=True)
+
+    problems = []
+    for value in (5, True, ["x"], {"a": 1}):
+        reply, text = call("list", {"project_root": value})
+        if "error" not in reply or "project_root" not in text:
+            problems.append("project_root=%r: %s" % (value, text[:160]))
+    suite.record("G", "refused-non-string", problems,
+                 detail=["a number, bool, list or object is refused"])
+
+    # --- --config absolute: the worktree would silently keep the served one
+    abs_cfg = os.path.join(root, CFG)
+    _g_clear(every_dir)
+    reply = mod.handle_forge_call(
+        {"function": "build",
+         "params": {"targets": ["where"], "project_root": wt}}, root, abs_cfg)
+    text = reply_text(reply)
+    problems = []
+    if "error" not in reply or "config" not in text.lower() \
+            or "project_root" not in text:
+        problems.append("absolute --config with a worktree project_root was "
+                        "not refused naming both: %s" % text[:240])
+    if _g_markers(every_dir):
+        problems.append("something RAN: %s" % _g_markers(every_dir))
+    suite.record("G", "absolute-config-with-worktree-is-refused", problems,
+                 text=text, showable=True)
+
+    _g_clear(every_dir)
+    reply = mod.handle_forge_call(
+        {"function": "build", "params": {"targets": ["where"]}}, root, abs_cfg)
+    suite.record("G", "control-absolute-config-alone-runs",
+                 [] if "error" not in reply
+                 and os.path.exists(os.path.join(root, "served_ran.txt")) else
+                 ["absolute --config without project_root did not run the "
+                  "served `where`: %s" % reply_text(reply)[:200]],
+                 detail=["CONTROL: the refusal is about the combination"])
+
+    # --- status / list / describe / validate see the worktree --------------
+    real_wt = os.path.realpath(wt)
+    problems = []
+    for label, function, params in (
+            ("status", "status", {"project_root": wt}),
+            ("empty", None, {"project_root": wt})):
+        reply, text = call(function, params)
+        if "error" in reply:
+            problems.append("%s: refused: %s" % (label, text[:200]))
+            continue
+        root_line = next((ln for ln in text.splitlines()
+                          if ln.startswith("**Project root**")), "")
+        if real_wt not in root_line or "worktree" not in root_line:
+            problems.append("%s: the Project root line does not show the "
+                            "worktree as an override: %r" % (label, root_line))
+        if os.path.join(real_wt, CFG) not in text:
+            problems.append("%s: the Config line is not the worktree's "
+                            "descriptor" % label)
+        if "wtonly" not in text or "servedonly" in text:
+            problems.append("%s: the target summary is not the worktree's"
+                            % label)
+    suite.record("G", "status-shows-the-worktree", problems,
+                 detail=["function=status and the function-less call carrying "
+                         "only project_root are both the status reply"],
+                 text=text, showable=True)
+
+    # F6: a backtick and a newline in a worktree's name must not break the
+    # status reply's markdown: every label stays on its own line, and the
+    # Project root code span closes on its own line.
+    odd = fake_worktree("gserved", ".claude", "worktrees", "we`ird\nwt")
+    reply, text = call("status", {"project_root": odd})
+    lines = text.splitlines()
+    problems = []
+    if "error" in reply:
+        problems.append("a valid worktree with an odd name was refused: %r"
+                        % text[:200])
+    else:
+        want = ("## mcp-forge status", "**Project root**", "**Config**",
+                "**Parse**")
+        for i, head in enumerate(want):
+            if i >= len(lines) or not lines[i].startswith(head):
+                problems.append("line %d is not %r: %r"
+                                % (i, head, lines[i] if i < len(lines) else None))
+        root_line = lines[1] if len(lines) > 1 else ""
+        span = root_line.split("**Project root**: ", 1)[-1]
+        fence = len(span) - len(span.lstrip("`"))
+        body = span[fence:].split("`" * fence, 1)[0] if fence else ""
+        if not fence or "we`ird" not in body:
+            problems.append("the Project root span does not hold the whole "
+                            "path (fence %d): %r" % (fence, root_line))
+    suite.record("G", "status-escapes-odd-root-name", problems,
+                 detail=["F6: the effective root, served root and config are "
+                         "rendered in a code span no backtick in the path can "
+                         "close, and a newline is shown escaped"],
+                 text=text, showable=True)
+
+    problems = []
+    reply, text = call("list", {"project_root": wt})
+    if "error" in reply or "wtonly" not in text or "servedonly" in text:
+        problems.append("list: %s" % text[:200])
+    reply, text = call("describe", {"target": "wtonly", "project_root": wt})
+    if "error" in reply or "only the worktree has me" not in text:
+        problems.append("describe: %s" % text[:200])
+    reply, text = call("validate", {"project_root": wt})
+    if "error" in reply or real_wt not in text:
+        problems.append("validate: %s" % text[:200])
+    suite.record("G", "list-describe-validate-read-the-worktree", problems,
+                 text=text, showable=True)
+
+    # --- omitted / empty / the served root itself: unchanged --------------
+    problems = []
+    for label, params in (("omitted", {"targets": ["where"]}),
+                          ("empty", {"targets": ["where"], "project_root": ""}),
+                          ("served", {"targets": ["where"],
+                                      "project_root": root})):
+        _g_clear(every_dir)
+        reply, text = call("build", params)
+        if "error" in reply or _g_markers(every_dir) != [
+                os.path.join(root, "served_ran.txt")]:
+            problems.append("%s: not the served `where` in the served root: "
+                            "%s / %s" % (label, _g_markers(every_dir),
+                                         text[:160]))
+    suite.record("G", "control-served-root-unchanged", problems,
+                 detail=["CONTROL: no value, an empty one, or the served root "
+                         "itself is the behaviour before project_root"])
+
+    _g_clear(every_dir)
+    reply, text = call("build", {"targets": ["where"], "cwd": wt})
+    problems = []
+    if "error" not in reply or _g_markers(every_dir):
+        problems.append("a worktree cwd without project_root ran: %s"
+                        % text[:200])
+    elif "project_root" not in text:
+        problems.append("the foreign-cwd refusal does not point at "
+                        "project_root: %s" % text[:240])
+    suite.record("G", "worktree-cwd-refusal-names-project-root", problems,
+                 detail=["group F's refusal stands, and now names the param "
+                         "that builds the worktree"], text=text, showable=True)
+
+
+# ---------------------------------------------------------------------------
+# Group H -- a --config in a subdirectory (ci/forge.yaml)
+# ---------------------------------------------------------------------------
+#
+# The foreign-cwd walk used to probe <dir>/<basename(config)> only. With the
+# descriptor at ci/forge.yaml no tree carries a forge.yaml at its top, so a cwd
+# into a worktree -- or, from a worktree, back into the served root or into a
+# sibling -- was never refused. The walk now probes <dir>/<config>.
+
+CFG_SUB = os.path.join("ci", "forge.yaml")
+
+
+def group_h(suite, mod, ws):
+    root = ws.subdir("hserved")
+    ws.write_text(os.path.join("hserved", CFG_SUB), YAML_G_SERVED)
+    served_ci = os.path.join(root, "ci")
+    wts = {}
+    for name in ("wt1", "wt2", "wt3"):
+        wts[name] = ws.subdir("hserved", ".claude", "worktrees", name)
+        ws.write_text(os.path.join("hserved", ".claude", "worktrees", name,
+                                   ".git"), GIT_FILE)
+    for name in ("wt1", "wt2"):
+        ws.write_text(os.path.join("hserved", ".claude", "worktrees", name,
+                                   CFG_SUB), YAML_G_WT)
+    # F2: wt3's ci/ is a symlink to the served root's ci/, so its descriptor
+    # resolves OUTSIDE the worktree.
+    os.symlink(served_ci, os.path.join(wts["wt3"], "ci"))
+    every_dir = [root, served_ci] + list(wts.values())
+
+    def call(params):
+        try:
+            reply = mod.handle_forge_call({"function": "build",
+                                           "params": params}, root, CFG_SUB)
+        except Exception as exc:  # noqa: BLE001 -- recorded as the finding
+            reply = {"__raw_text__": "EXCEPTION %s: %s"
+                                     % (type(exc).__name__, exc)}
+        return reply, reply_text(reply)
+
+    for cid, params, ran_in, why in (
+            ("control-subdir-config-served-runs", {}, root,
+             "CONTROL: the served root's ci/forge.yaml runs at the root"),
+            ("control-subdir-config-worktree-runs",
+             {"project_root": wts["wt1"]}, wts["wt1"],
+             "CONTROL: project_root reads the worktree's own ci/forge.yaml"),
+            ("control-served-ci-cwd-runs", {"cwd": "ci"}, served_ci,
+             "CONTROL: the directory holding the served descriptor is not "
+             "foreign")):
+        _g_clear(every_dir)
+        reply, text = call(dict(params, targets=["where"]))
+        marker = "wt_ran.txt" if "project_root" in params else "served_ran.txt"
+        suite.record("H", cid,
+                     [] if "error" not in reply
+                     and _g_markers(every_dir) == [os.path.join(ran_in, marker)]
+                     else ["did not run only in %s: %s / %r"
+                           % (ran_in, _g_markers(every_dir), text[:200])],
+                     detail=[why], text=text, showable=True)
+
+    for cid, params, foreign, why in (
+            ("worktree-cwd-from-served-root-is-refused",
+             {"cwd": wts["wt1"]}, os.path.join(wts["wt1"], CFG_SUB),
+             "no project_root; cwd into a worktree whose descriptor is at "
+             "ci/forge.yaml, not at its top"),
+            ("cwd-back-into-served-root-is-refused",
+             {"project_root": wts["wt1"], "cwd": root},
+             os.path.join(root, CFG_SUB),
+             "from a worktree, the served root is the foreign project"),
+            ("sibling-worktree-cwd-is-refused",
+             {"project_root": wts["wt1"], "cwd": wts["wt2"]},
+             os.path.join(wts["wt2"], CFG_SUB),
+             "from a worktree, a sibling worktree is a foreign project")):
+        _g_clear(every_dir)
+        reply, text = call(dict(params, targets=["where"]))
+        problems = []
+        if "error" not in reply:
+            problems.append("not refused: %r" % text[:200])
+        elif os.path.realpath(foreign) not in text:
+            problems.append("the refusal does not name %s: %r"
+                            % (foreign, text[:240]))
+        if _g_markers(every_dir):
+            problems.append("something RAN: %s" % _g_markers(every_dir))
+        suite.record("H", cid, problems, detail=[why], text=text,
+                     showable=True)
+
+    _g_clear(every_dir)
+    reply, text = call({"targets": ["where"], "project_root": wts["wt3"]})
+    problems = []
+    if "error" not in reply:
+        problems.append("a worktree whose descriptor resolves outside it was "
+                        "accepted: %r" % text[:200])
+    elif "project_root" not in text or "descriptor" not in text \
+            or "\n" in text.strip():
+        problems.append("the refusal is not one line naming project_root and "
+                        "the descriptor: %r" % text[:240])
+    if _g_markers(every_dir):
+        problems.append("something RAN: %s" % _g_markers(every_dir))
+    suite.record("H", "descriptor-resolving-outside-worktree-is-refused",
+                 problems,
+                 detail=["F2: wt3/ci is a symlink to the served root's ci/"],
+                 text=text, showable=True)
+
+
+# ---------------------------------------------------------------------------
 # Group C -- hygiene
 # ---------------------------------------------------------------------------
 
@@ -668,6 +1150,8 @@ def run(opts=None):
         group_d(suite, mod, ws)
         group_e(suite, mod, ws)
         group_f(suite, mod, ws)
+        group_g(suite, mod, ws)
+        group_h(suite, mod, ws)
 
     group_c(suite, before, pyc_before)
     suite.print_summary()

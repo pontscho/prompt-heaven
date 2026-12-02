@@ -807,6 +807,14 @@ SUITES = [
     # undefined ${env.X} refused, a cwd inside another forge project refused)
     # took the count 16 -> 36, run RED first (12 of the 20 new cases failed;
     # the 8 that passed are the controls and the two declared decisions).
+    # Group G (params.project_root, a worktree of the served root per call)
+    # took it 36 -> 57, run RED first (19 of the 21 new cases failed; the 2
+    # that passed are a control and the non-string refusal the old
+    # unknown-param refusal already gave). The security fix round took it
+    # 57 -> 69, run RED first (9 of 12 failed; the 3 that passed are group H's
+    # controls): a symlinked or escaping worktree descriptor, a newline in an
+    # echoed path, a `..` component, a NUL byte, an odd root name in the
+    # status span, and the foreign-cwd walk under a subdirectory --config.
     ("forge_dispatch", run_forge_dispatch,
      "forge_call dispatch: `status` answers exactly what the empty call "
      "answers on all four of its paths, each with a control proving the "
@@ -816,7 +824,11 @@ SUITES = [
      "env_schema applies to build and clean targets and their requires: "
      "prerequisites, a required-missing key or an ${env.X} no layer defines "
      "refuses the target before any command runs, and a cwd inside another "
-     "forge project is refused before anything runs", 36),
+     "forge project is refused before anything runs; params.project_root "
+     "moves one call to a git worktree under .claude/worktrees/ (its own "
+     "descriptor, cwd inside it) and refuses every other path, nothing run; "
+     "and the foreign-cwd walk probes a subdirectory --config's full path",
+     69),
     # TYPED: 5 rules x 9 hosts + 1 judged-keys + 1 unconfigured + 5 control
     # + 2 hygiene. A host that learns to refuse an unknown parameter without a
     # row here IS the defect, so a count that moves when that roster moves is

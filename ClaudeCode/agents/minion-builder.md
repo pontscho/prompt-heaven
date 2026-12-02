@@ -39,7 +39,7 @@ The set of MCP servers available to you is not fixed — it varies per project, 
 
 | Domain | What to use |
 |---|---|
-| Build / test / clean orchestration | The build-orchestration MCP if one is loaded (e.g. forge). Only fall back to raw `Bash` when NO build MCP is present AND no project-level build config (`project-forge.yaml`, etc.) tells you otherwise. |
+| Build / test / clean orchestration | The build-orchestration MCP if one is loaded (e.g. forge). Only fall back to raw `Bash` when NO build MCP is present AND no project-level build config (`project-forge.yaml`, etc.) tells you otherwise. If your working directory is a git worktree under `<repo>/.claude/worktrees/<name>`, pass `params.project_root="<that worktree path>"` on EVERY `forge_call` (a `cwd` there is refused); forge then runs the worktree's own descriptor and sources. |
 | Source-code symbol navigation (definitions, references, types, diagnostics, hover, outline, refactor impact) | The semantic-navigation MCP for that file extension if one is loaded (purity's clangd-backed functions for C/C++/ObjC, luals for Lua, etc.). Never grep/Glob/Read-and-search for symbols when a semantic MCP covers the language. |
 | File search, content search, dir listing, file edits | The general file-operations MCP if one is loaded (e.g. purity). Prefer it over built-in `Grep`/`Glob`/`Edit` and over `Bash("find ...")` / `Bash("grep -r ...")` / `Bash("ls ...")`. |
 | Read-only git (status, diff, log, show, blame, merge-base) + the full stash workflow | The git MCP if one is loaded (e.g. `git_call`). NEVER `Bash("git ...")` for read-only ops. Bash git is allowed ONLY for mutating ops the MCP doesn't expose (commit, add, push). |

@@ -18,8 +18,11 @@ Usage:
                        [--log-file <path>]       # implies --debug
 
   --project-root  Required. Project root containing project-forge.yaml.
+                  A call may move to a git worktree of it,
+                  <root>/.claude/worktrees/<name>, with params.project_root.
   --config        Override the YAML descriptor (path is relative to
-                  --project-root, or absolute).
+                  --project-root, or absolute; an absolute one refuses
+                  params.project_root).
 """
 
 import argparse
@@ -1269,11 +1272,33 @@ def _markdown_run_section(target: str, kind: str, command: str,
 	return "\n".join(lines), ok
 
 
+def _md_code(text: str) -> str:
+	"""`text` as one markdown code span that nothing inside it can break.
+
+	A string with a newline or any other non-printable character is shown as
+	its repr(), so it stays on one line. The fence is one backtick longer than
+	the longest backtick run inside (CommonMark), padded with a space when the
+	text starts or ends with a backtick. An ordinary path renders exactly as
+	`path`.
+	"""
+	shown = text if text.isprintable() else repr(text)
+	longest = max((len(run) for run in re.findall(r"`+", shown)), default=0)
+	fence = "`" * (longest + 1)
+	pad = " " if shown.startswith("`") or shown.endswith("`") else ""
+	return f"{fence}{pad}{shown}{pad}{fence}"
+
+
 def handle_status(cfg: Dict[str, Any], cfg_path: str, project_root: str,
-                  parse_error: Optional[str], validation: List[ValidationIssue]) -> dict:
+                  parse_error: Optional[str], validation: List[ValidationIssue],
+                  served_root: Optional[str] = None) -> dict:
 	lines = ["## mcp-forge status"]
-	lines.append(f"**Project root**: `{project_root}`")
-	lines.append(f"**Config**: `{cfg_path}`")
+	if served_root:
+		lines.append(f"**Project root**: {_md_code(project_root)} (worktree "
+		             f"override via params.project_root; served root "
+		             f"{_md_code(served_root)})")
+	else:
+		lines.append(f"**Project root**: {_md_code(project_root)}")
+	lines.append(f"**Config**: {_md_code(cfg_path)}")
 	if parse_error:
 		lines.append(f"**Parse**: ERROR — {parse_error}")
 		return {"__raw_text__": "\n".join(lines)}
@@ -1439,12 +1464,17 @@ def _foreign_forge_config(cwd: str, project_root: str, cfg_path: str) -> Optiona
 	its result as theirs, so such a cwd is refused.
 
 	Inside the root: walk up from cwd to the root, EXCLUDING the root; any
-	directory on the way holding a file of the descriptor's name is foreign.
-	Outside the root: walk up from cwd to the filesystem root; any descriptor
-	found there other than the one this server serves is foreign. A cwd outside
-	the root with no descriptor in it or above it stays allowed.
+	directory on the way holding a descriptor is foreign. Outside the root:
+	walk up from cwd to the filesystem root; any descriptor found there other
+	than the one this server serves is foreign. A cwd outside the root with no
+	descriptor in it or above it stays allowed.
+
+	"A descriptor" in a directory D is D/<config> for a relative --config --
+	the FULL relative path, so a ci/forge.yaml config finds a worktree's
+	ci/forge.yaml, which a probe of D/forge.yaml never would -- and
+	D/<basename> for an absolute one, which has no layout to copy.
 	"""
-	name = os.path.basename(cfg_path)
+	name = os.path.basename(cfg_path) if os.path.isabs(cfg_path) else cfg_path
 	root = os.path.realpath(project_root)
 	abs_cfg = cfg_path if os.path.isabs(cfg_path) else os.path.join(project_root, cfg_path)
 	own = os.path.realpath(abs_cfg)
@@ -1481,12 +1511,102 @@ def _resolve_cwd(cfg: Dict[str, Any], params: dict, project_root: str,
 	foreign = _foreign_forge_config(cwd, project_root, cfg_path)
 	if foreign:
 		root = os.path.realpath(project_root)
+		# The tree that owns the foreign descriptor: strip as many components
+		# as the probed name has (one for an absolute --config's basename).
+		probed = os.path.basename(cfg_path) if os.path.isabs(cfg_path) else cfg_path
+		tree = foreign
+		for _ in os.path.normpath(probed).split(os.sep):
+			tree = os.path.dirname(tree)
 		return cwd, (
-			f"cwd {cwd} has its own {os.path.basename(cfg_path)} ({foreign}); "
+			f"cwd {cwd} has its own {probed} ({foreign}); "
 			f"this forge serves {root} and would run that root's commands "
-			f"there. Nothing was run. Launch a forge with --project-root "
-			f"{os.path.dirname(foreign)} to build that tree.")
+			f"there. Nothing was run. If that tree is a git worktree under the "
+			f"served root's .claude/worktrees/, pass params.project_root="
+			f"{tree} instead of cwd; otherwise launch a "
+			f"forge with --project-root {tree}.")
 	return cwd, None
+
+
+WORKTREES_SUBDIR = os.path.join(".claude", "worktrees")
+
+
+def _select_project_root(params: dict, project_root: str,
+                         cfg_path: str) -> Tuple[str, Optional[str], Optional[str]]:
+	"""The call's effective root from params.project_root.
+
+	Returns (root, error, served): `served` is the served root when the call
+	was moved to a worktree, None when it stays on the served root; `error` is
+	a one-line refusal, and then nothing of the call may run.
+
+	A Claude Code worktree is <served>/.claude/worktrees/<name>. A value is
+	accepted only when it names exactly that: it carries no NUL byte and no
+	`..` component; the given path (a relative one joined to the served root)
+	does not end in a symlink; its realpath sits ONE level below
+	realpath(served)/.claude/worktrees/; it is a directory; its .git is a
+	regular FILE (a worktree's pointer) -- not a directory (a clone) and not a
+	symlink; and its descriptor, <worktree>/<config>, is not a symlink and
+	resolves inside the worktree. Omitted, empty, or the served root itself
+	means the served root. The served root stays the anchor: nothing here
+	moves it, the effective root lives in the caller's local only.
+
+	Every path echoed in a refusal is repr()'d, so a newline or a control
+	character in a directory name cannot split the one-line answer.
+	"""
+	value = params.get("project_root")
+	if value is None or value == "":
+		return project_root, None, None
+	served = os.path.realpath(project_root)
+	wt_dir = os.path.join(served, WORKTREES_SUBDIR)
+	rule = (f"project_root must name a git worktree directly under "
+	        f"{wt_dir + os.sep!r} (one level, no '..', not a symlink, a directory "
+	        f"whose .git is a regular file); nothing was run")
+
+	def refuse(why: str) -> Tuple[str, Optional[str], Optional[str]]:
+		return project_root, f"project_root {value!r} is refused: {why}; {rule}", None
+
+	if not isinstance(value, str):
+		return project_root, (f"project_root must be a string, got "
+		                      f"{type(value).__name__}: {rule}"), None
+	# Before any filesystem call: on Python 3.13+ realpath raises ValueError on
+	# a NUL, which would surface as an internal error with a traceback.
+	if "\x00" in value:
+		return refuse("it contains a NUL byte")
+	# Refused outright rather than resolved: with no `..` the lexical
+	# normalisation below (dropping `.`, `//` and a trailing slash) names the
+	# very entry the kernel would, so the symlink test is faithful.
+	if ".." in value.replace("\\", "/").split("/"):
+		return refuse("it has a '..' component")
+	joined = value if os.path.isabs(value) else os.path.join(served, value)
+	try:
+		if os.path.islink(os.path.normpath(joined)):
+			return refuse("its final component is a symlink")
+		cand = os.path.realpath(joined)
+		if cand == served:
+			return project_root, None, None
+		if os.path.dirname(cand) != wt_dir:
+			return refuse(f"{cand!r} is not one level below {wt_dir!r}")
+		if not os.path.isdir(cand):
+			return refuse(f"{cand!r} is not a directory")
+		git = os.path.join(cand, ".git")
+		if os.path.islink(git) or not os.path.isfile(git):
+			return refuse(f"{git!r} is not a regular file (a .git directory is "
+			              f"a clone, not a worktree)")
+		if os.path.isabs(cfg_path):
+			return refuse(f"--config is absolute ({cfg_path!r}), so the worktree "
+			              f"would silently keep the served root's descriptor; "
+			              f"launch forge with a relative --config to use "
+			              f"project_root")
+		# The descriptor this call will read must be the worktree's own file:
+		# not a symlink, and not reached through a symlinked directory that
+		# leads out of the worktree (CWE-59).
+		abs_cfg = os.path.join(cand, cfg_path)
+		real_cfg = os.path.realpath(abs_cfg)
+		if os.path.islink(abs_cfg) or os.path.commonpath([cand, real_cfg]) != cand:
+			return refuse(f"its descriptor {abs_cfg!r} is a symlink or resolves "
+			              f"outside the worktree ({real_cfg!r})")
+	except (ValueError, OSError) as exc:
+		return refuse(f"the path could not be examined ({type(exc).__name__})")
+	return cand, None, served
 
 
 def _execute_target(cfg: Dict[str, Any], kind: str, target: str,
@@ -2035,17 +2155,20 @@ FORGE_FUNCTIONS = ("list", "describe", "validate", "build", "test", "clean")
 # unknown key is REFUSED rather than dropped: `targetz` used to build nothing
 # and say so in a voice that sounded like success. `max_answer_chars` is in
 # every row because the ceiling is applied to every reply (_answer_ceiling).
-# The empty call (status) reads no params and is not checked. Held to the
+# `project_root` is in every row too: handle_forge_call reads it for every
+# function (_select_project_root) before the config path is computed.
+# The empty call (status) is not checked; it may carry max_answer_chars and
+# project_root. Held to the
 # handlers' actual reads and to the skill by tests/test_param_contract.py.
 _RUN_PARAMS = frozenset({
 	"targets", "target", "env", "filter", "ncpu", "timeout", "cwd",
-	"max_answer_chars",
+	"max_answer_chars", "project_root",
 })
 ACCEPTED_PARAMS = {
-	"list":     frozenset({"kind", "max_answer_chars"}),
+	"list":     frozenset({"kind", "max_answer_chars", "project_root"}),
 	# Without a target, describe falls back to `list`, which reads `kind`.
-	"describe": frozenset({"target", "kind", "max_answer_chars"}),
-	"validate": frozenset({"path", "max_answer_chars"}),
+	"describe": frozenset({"target", "kind", "max_answer_chars", "project_root"}),
+	"validate": frozenset({"path", "max_answer_chars", "project_root"}),
 	"build":    _RUN_PARAMS,
 	"test":     _RUN_PARAMS | {"auto_build"},
 	"clean":    _RUN_PARAMS,
@@ -2091,7 +2214,7 @@ def handle_forge_call(arguments: dict,
 	# status request. An explicit `status` (folded above) is: it keeps whatever
 	# params it carries, so the check runs only on a function that was empty.
 	if not function and not status_named:
-		missing = _missing_function_refusal(arguments, params, FORGE_FUNCTIONS, ("function", "params", "f", "p"), ("max_answer_chars",))
+		missing = _missing_function_refusal(arguments, params, FORGE_FUNCTIONS, ("function", "params", "f", "p"), ("max_answer_chars", "project_root"))
 		if missing:
 			return {"error": missing}
 
@@ -2107,6 +2230,15 @@ def handle_forge_call(arguments: dict,
 	if refusal:
 		return {"error": refusal}
 
+	# params.project_root moves THIS call to a worktree of the served root. The
+	# local is rebound here, before anything derives a path from it, so the
+	# config, validate's path, cwd and settings.cwd all resolve against the
+	# worktree; the served root (the caller's argument) stays the anchor.
+	project_root, root_error, served_root = _select_project_root(
+		params, project_root, cfg_path)
+	if root_error:
+		return {"error": root_error}
+
 	# Load config (except for validate which loads its own)
 	cfg: Dict[str, Any] = {}
 	parse_error: Optional[str] = None
@@ -2116,7 +2248,7 @@ def handle_forge_call(arguments: dict,
 		if not os.path.isfile(abs_cfg):
 			if not function:
 				return handle_status({}, abs_cfg, project_root,
-				                     f"file not found: {abs_cfg}", [])
+				                     f"file not found: {abs_cfg}", [], served_root)
 			return {"error": f"config file not found: {abs_cfg}"}
 		try:
 			with open(abs_cfg, "r", encoding="utf-8") as f:
@@ -2126,7 +2258,8 @@ def handle_forge_call(arguments: dict,
 		except YAMLParseError as exc:
 			parse_error = str(exc)
 			if not function:
-				return handle_status({}, abs_cfg, project_root, parse_error, [])
+				return handle_status({}, abs_cfg, project_root, parse_error, [],
+				                     served_root)
 			return {"error": f"YAML parse error in {abs_cfg}: {exc}"}
 		except (OSError, UnicodeDecodeError) as exc:
 			return {"error": f"failed to read config: {exc}"}
@@ -2136,7 +2269,8 @@ def handle_forge_call(arguments: dict,
 			return {"error": f"config has {err_count} validation error(s):\n{detail}"}
 
 	if not function:
-		return handle_status(cfg, abs_cfg, project_root, None, validation_issues)
+		return handle_status(cfg, abs_cfg, project_root, None, validation_issues,
+		                     served_root)
 
 	try:
 		if function == "list":
@@ -2250,6 +2384,11 @@ FORGE_CALL_TOOL = {
 		"  filter key aliases: pattern/regex->grep, context->grep_context, invert->invert_grep.\n"
 		"  filter=\"\" (any empty value) drops the target's YAML filter and shows all output.\n"
 		"Aliases: target/t->targets, e->env, f->filter, j->ncpu, ab->auto_build, k/type->kind.\n\n"
+		"Worktrees: every function (status too) takes project_root -- a git worktree\n"
+		"  of the served root, <root>/.claude/worktrees/<name> (absolute or relative\n"
+		"  to the root), with a .git FILE, not a symlink. The call then reads THAT\n"
+		"  tree's project-forge.yaml and cwd resolves inside it. Anything else is\n"
+		"  refused and nothing runs. A worktree cwd without it is refused.\n\n"
 		"Example: function=\"test\", "
 		"params={\"targets\":[\"unit\"],\"env\":{\"JEST_FILTER\":\"rtmp\"}}\n"
 		"Call without 'function' (or with function=\"status\") for status.\n\n"
@@ -2280,7 +2419,8 @@ FORGE_CALL_TOOL = {
 					"meaning grep. "
 					"list: {kind?}. describe: {target?} (omit target to list all). validate: {path?}. "
 					"Every function also takes max_answer_chars (default "
-					f"{DEFAULT_MAX_CHARS}; <= 0 = no cut; test keeps the tail). "
+					f"{DEFAULT_MAX_CHARS}; <= 0 = no cut; test keeps the tail) "
+					"and project_root (a worktree under <root>/.claude/worktrees/). "
 					"Alias: 'p'."
 				),
 			},
@@ -2345,7 +2485,11 @@ class McpServer:
 		#     re-reads and re-parses it per call and YAMLParser is instantiated
 		#     per parse, so each handler owns its own cfg dict and its own parser;
 		#   * this instance holds two strings, both written in __init__ before the
-		#     loop starts and never reassigned;
+		#     loop starts and never reassigned. The root is per CALL now
+		#     (params.project_root may name a worktree), but that choice lives in
+		#     handle_forge_call's local `project_root` only: self.project_root is
+		#     the anchor the worktree is checked against and is never rebound, so
+		#     one call's worktree cannot leak into another's;
 		#   * run_command holds its Popen in a local — no shared handle; the one
 		#     other reference is its OWN request's _Reclaim (R-0006), made per
 		#     request in _serve and lock-guarded — and the

@@ -158,18 +158,41 @@ Alias: `file`. **ALWAYS** call `validate` after editing `project-forge.yaml`.
 | `filter` | object | no | `{grep, grep_context, invert_grep, head, tail}` |
 | `ncpu` | int | no | Override `configuration.settings.ncpu` |
 | `timeout` | int | no | Override per-target/global timeout (seconds) |
-| `cwd` | string | no | Override the commands' working directory (root-relative or absolute). It moves the subprocess only -- the YAML read is always the root's. A cwd inside another forge project is refused (see below) |
+| `cwd` | string | no | Override the commands' working directory (root-relative or absolute). It moves the subprocess only -- the YAML read is always the call's root's. A cwd inside another forge project is refused (see below) |
+| `project_root` | string | no | A git worktree of the served root, `<root>/.claude/worktrees/<name>` (absolute, or relative to the served root). The call then reads THAT tree's `project-forge.yaml` and `cwd` resolves inside it. Accepted by every function, `status` included. See below |
 
-**Worktrees and other forge projects:** forge serves exactly one descriptor,
-`<--project-root>/project-forge.yaml`. A call whose cwd (`params.cwd` or
+**Worktrees and other forge projects:** a call reads exactly one descriptor,
+`<root>/project-forge.yaml`, where `<root>` is the served `--project-root`
+unless `params.project_root` names a worktree. A call whose cwd (`params.cwd` or
 `configuration.settings.cwd`) lies in a directory that has its own
 `project-forge.yaml` -- a git worktree, a vendored sub-project -- would run the
 ROOT's commands against that tree, so it is refused with an error and nothing
-runs (prerequisites included). The walk goes up from the cwd to, but not
+runs (prerequisites included). "Its own descriptor" means `<dir>/<--config>`
+-- the full relative path, so with `--config ci/forge.yaml` a tree holding
+`ci/forge.yaml` counts (an absolute `--config` probes its file name only).
+The walk goes up from the cwd to, but not
 including, the root; for a cwd outside the root it goes up to `/` and only a
 descriptor other than the served one counts, so an outside cwd with no
-descriptor of its own still runs. To build a worktree, use a forge launched
-with `--project-root <worktree>`.
+descriptor of its own still runs.
+
+To build a Claude Code worktree (EnterWorktree / Agent isolation), pass
+`project_root=<worktree path>` on the call -- no second forge needed:
+```json
+{"function":"build", "params":{"targets":["app"],"project_root":".claude/worktrees/my-wt"}}
+```
+It is accepted only when the value has no `..` component and no NUL byte, the
+path's realpath sits exactly ONE level below
+`<served root>/.claude/worktrees/`, the path as given does not end in a
+symlink, it is a directory, its `.git` is a regular FILE (a worktree
+pointer; a `.git` directory is a clone and is refused), and its descriptor
+`<worktree>/<--config>` is not a symlink and resolves inside the worktree.
+Anything else is refused with one error line (paths in it are quoted, so an
+odd directory name cannot split it) and nothing runs. Omitted, empty, or the served
+root itself means the served root. With an absolute `--config` the worktree
+would silently keep the served root's descriptor, so that combination is
+refused too. Inside the worktree the cwd rule above applies unchanged: a cwd
+back into the served root is refused. The status reply shows the effective
+root and marks it as a worktree override.
 
 Aliases: `t→targets`, `e→env`, `f→filter`, `j→ncpu`, `timeout_sec→timeout`.
 ```json
@@ -655,7 +678,8 @@ When you create or edit `project-forge.yaml`:
 | `_warning: ${X} references undeclared env var` | Interpolation uses an unknown var | Add to `env_schema` or `configuration.env`, or remove the reference |
 | `**Status**: ERROR` `${env.X} in build.T is defined by no layer ...` | Same reference at run time: nothing was run | Same fix, or pass `X` in `params.env` |
 | `**Status**: ERROR` `required env var(s) X of build.T not set ...` | `required: true` key with no value from any layer | Pass it in `params.env` or set it in `configuration.env` |
-| `cwd ... has its own project-forge.yaml ...; this forge serves <root>` | `cwd` points into a worktree / another forge project | Use the forge launched with `--project-root` at that tree |
+| `cwd ... has its own project-forge.yaml ...; this forge serves <root>` | `cwd` points into a worktree / another forge project | For a worktree under `.claude/worktrees/`, drop `cwd` and pass `project_root=<worktree path>`; for any other forge project, use a forge launched with `--project-root` at that tree |
+| `project_root '...' is refused: ...; project_root must name a git worktree directly under '<root>/.claude/worktrees/' ...` | The path is nested, outside `.claude/worktrees/`, has a `..` or a NUL, ends in a symlink, is not a directory, or has no `.git` FILE; its descriptor is a symlink or resolves outside it; or `--config` is absolute | Pass the worktree directory itself (`.claude/worktrees/<name>`); a clone or another project needs its own forge |
 
 ## Anti-patterns — do NOT do these
 

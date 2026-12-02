@@ -436,8 +436,11 @@ def lldb_dispatch_for(mod):
 HOSTS = [
     {"file": "mcp-forge.py",
      "rows": forge_rows,
-     "every": {"max_answer_chars"},
-     "every_roots": [("_answer_ceiling", "params")],
+     # project_root: read by handle_forge_call (_select_project_root) for
+     # every function, before the config path is computed.
+     "every": {"max_answer_chars", "project_root"},
+     "every_roots": [("_answer_ceiling", "params"),
+                     ("handle_forge_call", "params")],
      "dispatch": ("handle_forge_call", "params"),
      "dispatch_for": lambda mod: {"validate": {"path"}},
      "aliases": "PARAM_ALIASES",

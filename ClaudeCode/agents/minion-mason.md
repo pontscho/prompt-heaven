@@ -63,6 +63,8 @@ forge_call function="test"  params={targets:[...], filter:"<suite:test>"}   # ru
 forge_call function="clean" params={targets:[...]}      # clean when needed
 ```
 
+**Worktree:** if your working directory is a git worktree under `<repo>/.claude/worktrees/<name>`, add `project_root:"<that worktree path>"` to the params of EVERY `forge_call` (a `cwd` there is refused). Forge then runs the worktree's own `project-forge.yaml` and sources; without it you build and test the main checkout, not your changes.
+
 **Fallback:** ONLY if `project-forge.yaml` does NOT exist may you use Bash for build/test (`cmake --build build`, `ctest --test-dir build`, `make -C build unit-tests`, etc.). Check with `list_dir` / `find_file` first.
 
 ### Database access → postgres_call (MANDATORY when a task touches PostgreSQL)

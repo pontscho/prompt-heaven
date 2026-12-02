@@ -121,6 +121,8 @@ forge_call function="test"  params={targets:[...], filter:"<suite:test>"}   # fo
 forge_call function="test"  params={targets:[...]}                          # full suite — your final gate
 ```
 
+**Worktree:** if your working directory is a git worktree under `<repo>/.claude/worktrees/<name>`, add `project_root:"<that worktree path>"` to the params of EVERY `forge_call` (a `cwd` there is refused). Forge then runs the worktree's own `project-forge.yaml` and sources; without it you build and test the main checkout, not your changes.
+
 **Fallback:** only if `project-forge.yaml` does NOT exist may you use Bash for build/test. Check with `find_file` first.
 
 ### Native crashes → lldb (MANDATORY when there is a core dump or a segfault)
