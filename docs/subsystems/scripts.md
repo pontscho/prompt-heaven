@@ -308,7 +308,13 @@ the smoke check runs both as unregistered servers `Scripts/_mcp_smoke_test.py:SE
   key in it gives a run egress to an allowlist of hosts, and with
   `network.internal` to exact private `IP:port` pairs, only through a per-run
   CONNECT proxy the runner owns `Scripts/mcp-sandbox.py:_cfg_network`
-  ([[0033-egress-through-an-allowlisting-proxy]]). It speaks stdio only and
+  ([[0033-egress-through-an-allowlisting-proxy]]), and an optional
+  `skill_out_overrides` list raises the `out/` caps for exact `(tier, skill)`
+  pairs, which a run names in `run_script`'s `skill` member, under its own
+  64 MiB reply bound `Scripts/mcp-sandbox.py:_cfg_skill_out`; behind
+  mcp-proxy both reply bounds are also capped by the frame limit the proxy
+  passes in `MCP_PROXY_FRAME_LIMIT` `Scripts/mcp-sandbox.py:_proxy_frame_limit`.
+  It speaks stdio only and
   runs as an `mcp-proxy --http` child: either the single child of a dedicated
   proxy instance or, as deployed, a sibling child in the member's own proxy
   beside mcp-skill; its consumer is mcp-skill either way ([[mcp-sandbox]]). Its
@@ -327,9 +333,13 @@ the smoke check runs both as unregistered servers `Scripts/_mcp_smoke_test.py:SE
   over a loopback-only HTTP client `Scripts/mcp-skill.py:RunnerClient`
   (`--runner-url`, `--runner-token-file`). A `run` may also carry `inputs`,
   files staged beside the script bundle under their own count and byte bounds
-  `Scripts/mcp-skill.py:_validate_inputs`; the `.pdf`, `.typ` and `.md` files a
-  run leaves under `out/` come back as EmbeddedResource blocks after the text
-  `Scripts/mcp-skill.py:_doc_block`, and the result's `_meta` names the skill
+  `Scripts/mcp-skill.py:_validate_inputs`; the `.pdf`, `.typ`, `.md` and
+  `.docx` files a run leaves under `out/` come back as EmbeddedResource blocks
+  after the text `Scripts/mcp-skill.py:_doc_block`, and so do a `.png`,
+  `.jpg` or `.jpeg` whose leading bytes carry its signature, for the skills
+  listed with `--image-skill TIER:SKILL` only, whose runs also get an answer
+  cap of the runner's 64 MiB override bound plus 64 KiB
+  `Scripts/mcp-skill.py:_runner_answer_cap`; the result's `_meta` names the skill
   and tier that ran `Scripts/mcp-skill.py:_sanitize_run_result`. ai-soul reaches
   it as an mcp-proxy child with `relist` on. Its tiers, file hygiene, answer shape and the runner
   client are [[mcp-skill]].

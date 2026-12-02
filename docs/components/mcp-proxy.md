@@ -10,8 +10,8 @@ sources:
   - tests/test_mcp_proxy.py
   - tests/files/mcp_proxy/tf_stub_child.py
 verified:
-  commit: e3a15a5
-  date: 2026-11-30
+  commit: e9f387e
+  date: 2026-12-02
 links:
   - 0027-the-proxy-relays-it-never-composes
   - 0008-a-serialized-read-loop-looks-like-a-dead-server
@@ -53,7 +53,17 @@ must exist) replaces `{scripts}` — the whole string or a leading `{scripts}/` 
 in a child's `command`, `wrapper` and `args`, and a child using it without the
 key is refused `Scripts/mcp-proxy.py:_cfg_subst_scripts`. A child's argv is a list, never a shell
 string `Scripts/mcp-proxy.py:build_child_argv`, and its environment is the
-proxy's own minus the bearer-token variable `Scripts/mcp-proxy.py:build_child_env`.
+proxy's own minus the bearer-token variable, updated with the child's config
+`env`, and then `MCP_PROXY_FRAME_LIMIT` set to that child's effective frame
+limit in decimal bytes (`frame_limit`, else `_MAX_FRAME`)
+`Scripts/mcp-proxy.py:build_child_env` `Scripts/mcp-proxy.py:_FRAME_ENV`. It is
+set last, so an inherited value (a proxy behind a proxy) never reaches the
+child, and a child config `env` naming it is refused like the token variable
+`Scripts/mcp-proxy.py:_cfg_child`. It lets a child that sizes its replies keep
+its worst-case reply line under the frame that would otherwise kill it
+([[mcp-sandbox]] reads it; security review 20261202-121500, F6). One
+environment key set by the proxy, no payload composed
+([[0027-the-proxy-relays-it-never-composes]]).
 Each child is spawned in its own session with the project root as its cwd
 `Scripts/mcp-proxy.py:start`.
 
@@ -369,8 +379,12 @@ subprocess over stdio and Streamable HTTP in front of an adversarial stub child
 `tests/files/mcp_proxy/tf_stub_child.py`, which crashes, stalls, floods,
 pollutes its stdout, paginates, emits progress after its result and asks the
 proxy for sampling on command; nothing imports it. The groups follow the shape
-above: config refusals in-process `tests/test_mcp_proxy.py:group_a`, eager
-start and the duplicate refusal `tests/test_mcp_proxy.py:group_b`, routing
+above: config refusals in-process `tests/test_mcp_proxy.py:group_a` (A14:
+`MCP_PROXY_FRAME_LIMIT` in the built child environment, a config `env` naming
+it refused), eager start and the duplicate refusal
+`tests/test_mcp_proxy.py:group_b` (B8: a live child sees
+`MCP_PROXY_FRAME_LIMIT` equal to its `frame_limit`, the default when unset;
+A14 and B8 run red first, 2 of 2), routing
 `tests/test_mcp_proxy.py:group_c`, the cancel forwarded with the child's own id
 `tests/test_mcp_proxy.py:group_d`, progress mapping
 `tests/test_mcp_proxy.py:group_e`, death, backoff and the restart budget
@@ -394,7 +408,7 @@ failure served stale and still rate-bounded, coalescing, the min interval, the
 HTTP front, a list during a restart, and the relist task cancelled on stop — and
 sandbox hygiene `tests/test_mcp_proxy.py:group_l`, which runs after group M so
 its snapshot sees every fixture write. Its case count is declared once, in
-`tests/run.py:SUITES` (128 since J51-J54 moved it from 124), and checked
+`tests/run.py:SUITES` (130 since A14 and B8 moved it from 128), and checked
 against the run; the per-group detail is the
 suite's row in [[tests]].
 
@@ -441,6 +455,11 @@ of the proxy meets first:
   literal over 4300 characters) is dropped like any non-JSON line, so the call
   it answered waits for its `call_timeout` rather than failing at once.
 - A grandchild that put itself in its own session survives the group sweep.
+- `MCP_PROXY_FRAME_LIMIT` is overwritten, never min'd: a proxy behind a proxy
+  passes its own child's frame, not the smaller of the two. It is inherited by
+  the child's whole subtree, so a grandchild that also reads it (an unrelated
+  stdio mcp-sandbox) sees this proxy's value ([[mcp-sandbox]], V1 and V3,
+  owner-accepted).
 - The ready file's removal is best effort: a file another writer puts in its
   place between the pid read and the unlink is removed unseen, and SIGKILL, or
   any exit that skips the ordered shutdown, leaves the file behind with a dead

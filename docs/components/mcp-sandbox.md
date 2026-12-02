@@ -3,14 +3,14 @@ name: mcp-sandbox
 type: component
 status: active
 title: mcp-sandbox — the sandboxed script runner
-description: The stdio MCP server that runs a caller's inline script under one configured interpreter through sbx restricted mode behind one sandbox_call tool -- one strict JSON config file and no policy flags, the run lifecycle from a non-blocking slot through a self-refreshing interpreter plan, an fd-relative workdir, the supervised sbx spawn and its status protocol, to the flatten remover and the quarantine; the optional network allowlist and the per-run CONNECT proxy that is a run's only way out; the four refusal codes, the KD-17 timeout chain and the startup bound, its launch behind mcp-proxy --http, how it is tested and what it declares rather than gates.
+description: The stdio MCP server that runs a caller's inline script under one configured interpreter through sbx restricted mode behind one sandbox_call tool -- one strict JSON config file and no policy flags, the run lifecycle from a non-blocking slot through a self-refreshing interpreter plan, an fd-relative workdir, the supervised sbx spawn and its status protocol, to the flatten remover and the quarantine; the optional network allowlist and the per-run CONNECT proxy that is a run's only way out; the optional per-skill out/ cap overrides with their own 64 MiB reply bound, and both reply bounds capped by the frame limit mcp-proxy passes in MCP_PROXY_FRAME_LIMIT; the four refusal codes, the KD-17 timeout chain and the startup bound, its launch behind mcp-proxy --http, how it is tested and what it declares rather than gates.
 sources:
   - Scripts/mcp-sandbox.py
   - tests/test_mcp_sandbox.py
   - tests/files/mcp_sandbox/config.json.tmpl
 verified:
-  commit: 877f54c
-  date: 2026-11-12
+  commit: e9f387e
+  date: 2026-12-02
 links:
   - mcp-skill
   - mcp-proxy
@@ -74,11 +74,13 @@ it is read up to `Scripts/mcp-sandbox.py:_CONFIG_MAX_BYTES` and must be UTF-8
 job is to refuse a repeated key `Scripts/mcp-sandbox.py:_refuse_duplicate_keys_parse`
 (declared in the strict-JSON exception table on [[generated-regions]]).
 
-**Every key is required but one, unknown keys are refused at every level.** The
+**Every key is required but two, unknown keys are refused at every level.** The
 top level is `version` (1), `sbx`, `work_root`, `seccomp`, `log_content`,
-`interpreters` and `limits`, plus the one optional key `network`
+`interpreters` and `limits`, plus the optional keys `network` and
+`skill_out_overrides`
 `Scripts/mcp-sandbox.py:_CONFIG_OPTIONAL_KEYS` `Scripts/mcp-sandbox.py:load_config`
-(the example below leaves it out, which is a run with no network):
+(the example below leaves both out, which is a run with no network and the
+process-wide `out/` caps for every skill):
 
 ```json
 {
@@ -159,6 +161,24 @@ top level is `version` (1), `sbx`, `work_root`, `seccomp`, `log_content`,
   loopback or a private address (an IP literal stays refused in `allow`); with
   it `allow` may be absent or empty, without it `allow` stays required
   (`mcp_sandbox:A20`).
+- `skill_out_overrides` is optional, and absent (or `[]`) means every run keeps
+  the process-wide `out/` caps. Present, it is a list of at most
+  `Scripts/mcp-sandbox.py:_OVERRIDE_MAX` entries, each exactly
+  `{tier, skill, max_out_bytes, max_out_files}`
+  `Scripts/mcp-sandbox.py:_OVERRIDE_KEYS` `Scripts/mcp-sandbox.py:_cfg_skill_out`:
+  `tier` is `household` or `private` `Scripts/mcp-sandbox.py:_SKILL_TIERS`,
+  `skill` is one exact mcp-skill name
+  (`Scripts/mcp-sandbox.py:_SKILL_NAME_RE`, the grammar of mcp-skill's
+  `_COMPONENT_RE`), so no wildcard or glob can be spelled, `max_out_bytes` is
+  at most `Scripts/mcp-sandbox.py:_OVERRIDE_OUT_BYTES_MAX` (20 MiB) and
+  `max_out_files` at most `Scripts/mcp-sandbox.py:_OVERRIDE_OUT_FILES_MAX`
+  (128). An unknown or missing key, a second entry for the same
+  `(tier, skill)` and a wrong type are refused naming `skill_out_overrides[i]`,
+  never the value. An entry raises only those two caps, for that one skill;
+  every other limit stays process-wide, and the entry is priced against its own
+  reply bound (below). The list is the operator's allowlist; which skill a run
+  belongs to is what the caller says in `run_script`'s `skill` ("run_script:
+  the run lifecycle").
 - Every integer limit is range-checked without coercion — a bool, a float or a
   string is refused — against `Scripts/mcp-sandbox.py:_LIMIT_RANGES`; the
   ranges are the code's, this page does not copy them. `timeout_ms` runs from
@@ -202,6 +222,39 @@ case through the real tool-result path and checks it stays inside the bound,
 bound: `max_timeout_ms` plus the fixed run terms
 `Scripts/mcp-sandbox.py:_RUN_FIXED_TERMS_S` must fit under the run deadline
 (unreachable with the 120000 cap; it pins the arithmetic in code).
+
+**A per-skill override has its own reply bound.** Each `skill_out_overrides`
+entry is priced by the same formula `Scripts/mcp-sandbox.py:_worst_reply`, with
+the entry's two caps and the process-wide streams, against
+`Scripts/mcp-sandbox.py:_OVERRIDE_RESPONSE_BOUND` (64 MiB, chosen equal to
+mcp-proxy's default frame `Scripts/mcp-proxy.py:_MAX_FRAME`) instead of the
+16 MiB `_RESPONSE_BOUND`, which stays the process-wide bound
+`Scripts/mcp-sandbox.py:_cfg_skill_out`. An entry over it is refused naming
+the entry. mcp-skill keeps a hand copy of the 64 MiB as its larger answer cap
+([[mcp-skill]]); `mcp_sandbox:M21` pins the proxy's `_MAX_FRAME`, this bound
+and mcp-skill's `_RUNNER_OVERRIDE_RESPONSE_BOUND` to one value.
+
+**Behind mcp-proxy both bounds are capped by its frame limit.** A reply line
+longer than the proxy's `frame_limit` is an oversize frame that kills this
+child, and the proxy accepts a `frame_limit` down to 1 MiB, so neither bound
+may assume the default frame (security review 20261202-121500, F6). mcp-proxy
+therefore passes every child its effective frame limit in
+`MCP_PROXY_FRAME_LIMIT` ([[mcp-proxy]]), and `load_config` reads it first
+`Scripts/mcp-sandbox.py:_proxy_frame_limit`: absent (plain stdio, no proxy),
+the two bounds are unchanged; present, it must be ASCII decimal digits with no
+sign, space, leading zero or separator, inside
+`Scripts/mcp-sandbox.py:_PROXY_FRAME_RANGE` (a hand copy of mcp-proxy's
+`_FRAME_RANGE`, pinned by `mcp_sandbox:M17`), or the start is refused with a
+message that names the variable and never its value. Both the process-wide
+limits and every override are then priced against `min(bound, frame)`
+`Scripts/mcp-sandbox.py:_reply_bound`, and a refusal over the frame says
+"above the frame limit mcp-proxy passed in MCP_PROXY_FRAME_LIMIT", again
+without the number. The margin is zero on purpose
+`Scripts/mcp-sandbox.py:_FRAME_MARGIN`: asyncio's `readuntil` limit counts the
+bytes before the newline, the reply line is serialized ASCII-only, and
+`_worst_reply` already prices the whole line, both copies and the JSON-RPC
+frame included; a non-zero margin would also move the 64 MiB override edge
+behind a default-frame proxy.
 
 A limit that passes its range can still be refused at run time. `sbx` applies
 the address-space, CPU, process, file-size and open-file limits strictly and,
@@ -309,8 +362,14 @@ with no state change.
 ## run_script: the run lifecycle
 
 **Validation is pure and refuses before anything runs.** The members are exactly
-`files`, `entry`, `interpreter`, `args`, `stdin` and `timeoutMs`
-`Scripts/mcp-sandbox.py:_RUN_PARAMS`; each file is `{path, content}` with an
+`files`, `entry`, `interpreter`, `args`, `stdin`, `timeoutMs` and `skill`
+`Scripts/mcp-sandbox.py:_RUN_PARAMS`. `skill` is optional, set by mcp-skill and
+not by hand: `"<tier>/<skill-name>"`, one `/`, the tier one of
+`household` / `private` and the name in the mcp-skill grammar, or the call is
+`invalid_params` (malformed is refused, never defaulted)
+`Scripts/mcp-sandbox.py:_validate_skill`. A well-formed skill with no
+`skill_out_overrides` entry, and a call without `skill`, run under the
+process-wide caps. Each file is `{path, content}` with an
 optional `encoding` (`utf8` or strict `base64`) and `executable`, the decoded
 total is checked file by file before the next is decoded, and `timeoutMs` is an
 integer (never a bool) clamped to `max_timeout_ms`
@@ -379,7 +438,10 @@ admitted by the plan cache. Every refusal is `invalid_params` naming the member.
    a path longer than `Scripts/mcp-sandbox.py:_OUT_PATH_MAX_BYTES` is skipped,
    each directory is listed only up to the entry bound while `scandir` yields
    (only that bounded list is sorted, Q1), every skip sets
-   `outFilesTruncated`, and a file is sent as `utf8` only when it is strict UTF-8
+   `outFilesTruncated`, the `out/` caps are the process-wide ones unless the
+   run's `skill` names a `skill_out_overrides` entry, whose `max_out_bytes` and
+   `max_out_files` then replace them for this run only
+   `Scripts/mcp-sandbox.py:_out_limits`, and a file is sent as `utf8` only when it is strict UTF-8
    and that form is not dearer in the reply than `base64` (a file full of
    control characters, quotes or backslashes, or dense non-ASCII text, goes
    `base64`), else `base64`
@@ -556,7 +618,9 @@ read and exec sets; the limits; the backend (platform, engine, seccomp,
 `liveVerified` — true on macOS, false on Linux
 `Scripts/mcp-sandbox.py:LIVE_VERIFIED` — and the sbx path); `concurrency`
 (`max`, `inFlight`); `quarantine` (`count`, `max`); `network` (`enabled`,
-`allow`, `ports`; disabled and empty without a `network` key); and `degraded`.
+`allow`, `ports`; disabled and empty without a `network` key);
+`skillOutOverrides`, one `{skill: "<tier>/<name>", maxOutBytes, maxOutFiles}`
+per configured entry (empty without the key); and `degraded`.
 
 ## Concurrency and cancel
 
@@ -645,6 +709,17 @@ proxy's own token file, `--runner-max-body` equal to that proxy's
 fails startup takes the whole proxy down with it. With `work_root: null` that
 means one runner per uid.
 
+**The proxy's frame limit reaches the runner by environment.** Whichever shape,
+mcp-proxy sets `MCP_PROXY_FRAME_LIMIT` in the runner's environment to that
+child's frame limit, and refuses a child config `env` that names it
+`Scripts/mcp-proxy.py:build_child_env`; the runner caps both reply bounds by
+it at load ("The config file" above). Two deployment couplings follow from the
+per-skill override (R-0069): deploy this runner **before** an mcp-skill that
+sends `skill` on every `run_script`, since an older runner refuses the unknown
+member; and the runner proxy's `frame_limit` must be at least the 64 MiB
+override worst case for an override that uses it to load (the proxy default,
+`Scripts/mcp-proxy.py:_MAX_FRAME`, is exactly that).
+
 ## How it is tested
 
 The `mcp_sandbox` suite `tests/test_mcp_sandbox.py` renders every config from
@@ -688,6 +763,21 @@ denylist, configured NAT64 and the process-wide budget (N19-N22); and `I13`-`I17
 live `tests/test_mcp_sandbox.py:_run_i_egress` — an allowed HTTPS fetch, a host
 off the list refused, direct sockets and DNS denied inside, and no `network` key
 unchanged (I13 INFO when the host itself cannot reach the test host).
+
+The per-skill `out/` cap override (R-0069 task-074,
+[[0032-a-runner-behind-a-proxy]] addendum of 2026-12-02) added group M
+`tests/test_mcp_sandbox.py:_run_m`: `M1`-`M13` the `skill_out_overrides` key
+(the 20 MiB / 128 ceilings, wildcard, tier, duplicate and unknown-key
+refusals, the 64 MiB override reply bound at its edge, `run_script`'s `skill`
+refused when malformed, and 65 files / about 18 MiB untruncated for the
+allowlisted skill only while another skill and a skill-less run stay at the
+process-wide caps, in-process and live); the security fix round
+(20261202-121500) added `M14`-`M18` (both reply bounds capped by
+`MCP_PROXY_FRAME_LIMIT`, absent unchanged, malformed or out of range refusing
+start), run red first (4 of 5; M14 is a no-regression guard), and its review
+round `M19`-`M21` (the cap at its exact edge on the override and the
+process-wide path, and the three 64 MiB bounds pinned to one value), pins that
+passed on arrival.
 
 Live rows are INFO off macOS and under a nested Seatbelt — detected by one
 control sbx run whose stderr carries `sandbox_apply` — counted either way
@@ -762,3 +852,24 @@ These are recorded, not closed; the reasoning and measurements are in
   (sbx refuses a socket under its socket directories), and a proxy thread
   blocked in `getaddrinfo` runs on until the OS resolver gives up, no longer
   counting or relaying after `close()`.
+- **`run_script`'s `skill` is caller-asserted (F1).** It selects a
+  `skill_out_overrides` entry's larger `out/` caps, and the runner cannot tell
+  whether the caller really is mcp-skill running that skill: whoever holds the
+  runner token can name any configured skill and get its caps. The runner token
+  is the boundary, as for every other member (security review 20261202-121500,
+  owner-accepted).
+- **Overrides are name-keyed (F7).** An entry grants `(tier, skill)`, not a
+  particular version of that skill's scripts; a household skill republished
+  under the same name keeps the grant. Household publishing is member-approved
+  on the ai-soul side, which is what the grant relies on.
+- **The frame variable is overwritten, not min'd (V1).** mcp-proxy sets
+  `MCP_PROXY_FRAME_LIMIT` to its own child's frame, so a proxy behind a proxy
+  passes its own frame and not the smaller of the two.
+- **Absent means unchanged, which fails open (V2).** A runner whose environment
+  lost the variable prices against the default bounds as before. That matters
+  only under an env-clearing wrapper between the proxy and the runner, which
+  the runner deployment does not use.
+- **The variable is inherited by the whole child subtree (V3).** A low or
+  malformed `MCP_PROXY_FRAME_LIMIT` inherited from an ancestor can make an
+  unrelated stdio mcp-sandbox, or the test suite's in-process `load_config`,
+  refuse to start. The owner kept the environment mechanism as it is.

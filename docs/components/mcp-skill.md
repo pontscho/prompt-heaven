@@ -3,14 +3,14 @@ name: mcp-skill
 type: component
 status: active
 title: mcp-skill — the read-only skill loader and runner client
-description: The stdio MCP server that serves household and private skill tiers through one skill_call tool -- the skill index rendered as the tool description and refused whole over a UTF-16 ceiling, fd-relative file hygiene with fixed refusal reasons, sanitized and unframed text through a declared hand copy of the websearch sanitizer, and run through a bounded loopback HTTP client to the sandbox runner behind its own proxy; the ai-soul contract it relies on, how it is tested and what it declares rather than gates.
+description: The stdio MCP server that serves household and private skill tiers through one skill_call tool -- the skill index rendered as the tool description and refused whole over a UTF-16 ceiling, fd-relative file hygiene with fixed refusal reasons, sanitized and unframed text through a declared hand copy of the websearch sanitizer, and run through a bounded loopback HTTP client to the sandbox runner behind its own proxy, with produced documents and, for --image-skill skills only, signature-checked PNG/JPEG images as resource blocks; the ai-soul contract it relies on, how it is tested and what it declares rather than gates.
 sources:
   - Scripts/mcp-skill.py
   - tests/test_mcp_skill.py
   - tests/files/mcp_skill/stub_runner.py
 verified:
-  commit: 877f54c
-  date: 2026-11-12
+  commit: e9f387e
+  date: 2026-12-02
 links:
   - mcp-proxy
   - mcp-sandbox
@@ -305,7 +305,11 @@ refusal.
 `Scripts/mcp-skill.py:_runner_body`, measured against `--runner-max-body` (the
 runner proxy's `--max-body-bytes`) and refused `invalid_params` before any
 connection is opened; the same bytes are what is sent
-`Scripts/mcp-skill.py:prepare`.
+`Scripts/mcp-skill.py:prepare`. Every `run_script` carries the member `skill`,
+`"<tier>/<name>"` built from the resolved skill, never from the caller's text
+`Scripts/mcp-skill.py:_run_resolved`; the runner keys its per-skill `out/` cap
+override by it ([[mcp-sandbox]]), so the runner must be deployed first: an
+older one refuses the unknown member.
 
 **`RunnerClient`** is a hand-written, bounded Streamable HTTP MCP client
 `Scripts/mcp-skill.py:RunnerClient`:
@@ -340,8 +344,17 @@ connection is opened; the same bytes are what is sent
   (16 MiB, a hand copy of [[mcp-sandbox]]'s `_RESPONSE_BOUND` pinned equal by
   `mcp_skill:I12`), plus `Scripts/mcp-skill.py:_RUNNER_FRAMING_ALLOWANCE`
   (64 KiB) for the JSON-RPC envelope and the SSE lines, so no more than the
-  runner can legitimately send (security review round 1, M2; it was 32 MiB);
-  every body and every SSE
+  runner can legitimately send (security review round 1, M2; it was 32 MiB).
+  The one exception is a `run_script` whose `skill` is on `--image-skill`: its
+  answer is read under `Scripts/mcp-skill.py:_RUNNER_OVERRIDE_MAX_RESPONSE`,
+  the runner's per-skill override bound
+  `Scripts/mcp-skill.py:_RUNNER_OVERRIDE_RESPONSE_BOUND` (64 MiB, a hand copy
+  of [[mcp-sandbox]]'s `_OVERRIDE_RESPONSE_BOUND` pinned equal by
+  `mcp_skill:P12`) plus the same 64 KiB `Scripts/mcp-skill.py:_runner_answer_cap`;
+  `initialize` and every other answer keep the 16 MiB + 64 KiB cap (approved by
+  Zoltán for `--image-skill` runs only). A skill the runner gives an override
+  but that is not on `--image-skill` therefore keeps the smaller cap here, and
+  an answer over it is refused `sandbox_unavailable`. Every body and every SSE
   `data:` payload goes through `_strict_loads`
   `Scripts/mcp-skill.py:_post`. Each read is bounded by the per-read socket
   timeout `Scripts/mcp-skill.py:_RUNNER_SOCKET_TIMEOUT_S` and the time left of
@@ -378,7 +391,8 @@ say `Scripts/mcp-skill.py:_sanitize_run_result`:
 - **stdout**, bare, when it is not empty.
 - **`[stderr]`** on its own line and then stderr, only when stderr is not empty.
 - **`[out/<name>]`** and then the content, per output file, at most
-  `Scripts/mcp-skill.py:_RUN_OUT_FILES_SHOWN` (64) of them, with a `[N more out
+  `Scripts/mcp-skill.py:_RUN_OUT_FILES_SHOWN` (128, the runner's per-skill
+  override ceiling of `max_out_files`) of them, with a `[N more out
   file(s) not shown]` line for the rest. A `base64` file that strictly decodes to
   UTF-8 (the runner picks base64 for quote-heavy text by serialised cost) is
   shown as the decoded text, cleaned like a `utf8` one, when its encoded length
@@ -413,6 +427,30 @@ line, and it lists the emitted ones on one `[documents emitted as resources:
 ...]` line, never the base64. The server adds no bytes beyond the runner's
 out-file limits. Other extensions, and a refusal, are unchanged (ADR 0032,
 2026-11-09 addendum).
+
+**Images, for listed skills only.** `--image-skill TIER:SKILL` (repeatable,
+default none) names the skills whose runs may also return images
+`Scripts/mcp-skill.py:main`. Each entry is exactly `TIER:SKILL`, the tier one
+of `Scripts/mcp-skill.py:TIERS` and the skill a valid skill name
+(`Scripts/mcp-skill.py:_COMPONENT_RE`), so no wildcard can be spelled; a
+malformed or repeated entry refuses start, naming the entry's position and the
+rule, never its text `Scripts/mcp-skill.py:_parse_image_skills`. For a run
+whose `(tier, skill)` is listed `Scripts/mcp-skill.py:_images_allowed`, a
+`.png` out file is also emitted as an `image/png` blob resource and a `.jpg`
+or `.jpeg` as `image/jpeg` `Scripts/mcp-skill.py:_IMAGE_TYPES`, under the
+same uri, ordering and text-part rules as the documents
+`Scripts/mcp-skill.py:_doc_ext` `Scripts/mcp-skill.py:_doc_block`. The same
+name in the other tier is not listed, and `.json` is in neither map, so it is
+never emitted. Unlike a `.pdf`, an image's leading bytes are inspected (security
+review 20261202-121500, F2, fixed red first): decoded content that does not
+start with its extension's signature `Scripts/mcp-skill.py:_IMAGE_MAGIC`
+(`\x89PNG\r\n\x1a\n`, or `\xff\xd8\xff` for JPEG), or is shorter than it,
+is not emitted, and the text part names it with the fixed reason
+`content does not start with the <ext> signature`, never a byte of the
+content. Only that signature is checked: a text file (SVG, HTML) renamed to
+`.png` is stopped, a file that starts with the signature and holds anything
+after it is not. Being listed also raises the run's answer cap ("Bounded
+reads" above).
 
 **The result says which skill ran.** Every `run` result once the skill name
 resolved -- success, a script failure, a runner refusal, and a refusal raised
@@ -565,7 +603,18 @@ file that is UTF-8 is shown as text, a binary or invalid one keeps the metadata
 line, one over `_B64_SHOW_MAX` is not decoded), `N13`-`N15` (the schema
 advertises an optional `ref` with no `oneOf` and no `required`, an unresolved
 ref is refused with the hub-resolves sentence, a plain item is unchanged) and
-`O1`-`O7` (the run result's `_meta`).
+`O1`-`O7` (the run result's `_meta`), and `M15` (a `.docx` as a blob
+resource). Group P `tests/test_mcp_skill.py:_run_images` pins the image
+resources and the override cap (R-0069): `P1`-`P7` (a `.png` or `.jpg`/`.jpeg`
+as an `image/png` or `image/jpeg` blob only for a listed `(tier, skill)`,
+`.json` never, the same name in the other tier not listed, an invalid or
+repeated `--image-skill` entry refusing start, the default empty; 7 of 7 red
+first), `P8`-`P12` (every `run_script` carrying `skill`, the allowlisted run's
+answer cap at the override bound plus 64 KiB pinned to the runner's
+`_OVERRIDE_RESPONSE_BOUND`, 128 out files shown; P10 a no-regression guard,
+the rest red first) and `P13`-`P16` from the security fix round (an image
+whose leading bytes miss its extension's signature, or are shorter than it,
+not emitted and said so; 3 of 4 red first, P15 a no-regression guard).
 Its
 case count is declared once, in `tests/run.py:SUITES`, and checked against the
 run; the forge target is `mcp_skill`.
@@ -597,8 +646,8 @@ a smoke row with near-miss and documented-call probes
 - **Semantic injection is not prevented.** The sanitizer removes invisible and
   display-steering characters; it cannot stop an approved skill's plain text
   from saying something misleading, and no frame marks that text as data.
-- **A document's base64 now leaves the server.** For `.pdf`, `.typ` and `.md` out
-  files the bytes are in the result sent to the client (not in the text part);
+- **A document's base64 now leaves the server.** For `.pdf`, `.typ`, `.md` and
+  `.docx` out files the bytes are in the result sent to the client (not in the text part);
   the cap is still the runner's out-file limits, nothing is added, and no
   file's content is inspected beyond the `.typ`/`.md` UTF-8 and control-character
   rule. A `.typ` or `.md` is not sanitized, so bidi and zero-width characters survive
@@ -611,6 +660,28 @@ a smoke row with near-miss and documented-call probes
   only refuses one left unresolved. The 8, 12 MiB and 64 are the runner's
   documented figures, not values read from the runner (ADR 0032, inputs
   addendum).
+- **An image is typed by its leading signature only.** For a listed skill, a
+  `.png`/`.jpg`/`.jpeg` whose first bytes match is emitted whatever follows
+  them; nothing decodes or re-encodes the image (security review
+  20261202-121500, F2).
+- **The run's `skill` is caller-asserted at the runner (F1).** This server
+  always sends the resolved skill, but the runner cannot tell it from any other
+  holder of the runner token naming a configured skill to get its larger
+  `out/` caps; the token is the boundary ([[mcp-sandbox]]).
+- **An allowlisted run's answer is buffered several times (F4).** Up to
+  64 MiB + 64 KiB is read, parsed and re-encoded into the result in this
+  process, so one such run costs on the order of four copies. Concurrency is
+  bounded only by the runner's `limits.max_concurrent`, which is global across
+  all of a member's sessions because each household member has one proxy with
+  one mcp-skill and one mcp-sandbox child (ADR 0032, 2026-10-12 addendum);
+  the worst case is on the order of `max_concurrent` x 4 x 64 MiB. There is no
+  separate semaphore here (owner decision).
+- **The composed reply has no total cap on resources (F5).** The resource
+  blocks are bounded only indirectly, by the runner answer cap they were read
+  under; the 100000-character ceiling counts the text part only.
+- **Grants are name-keyed (F7).** `--image-skill` names `(tier, skill)`, not a
+  version: a skill republished under the same name keeps the grant, which rests
+  on household publishing being member-approved on the ai-soul side.
 - **The ai-soul-side bounds above are trusted, not re-checked**, and the
   Unicode-version skew between the two classifiers is a known residual.
 - **No change notification.** A new or edited skill reaches a client only when

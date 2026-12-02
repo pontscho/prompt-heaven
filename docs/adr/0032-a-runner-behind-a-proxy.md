@@ -744,3 +744,37 @@ The 2026-11-09 inputs addendum keeps its behaviour, but the advertised item sche
 ## Addendum (2026-11-12): ai-soul raised the SKILL.md body bound from 32768 to 65536 bytes
 
 The ai-soul peer reported on 2026-11-12 that skills.maxBodyBytes (SKILL_BODY_BYTES_CEILING and its default) is now 65536 (ai-soul commit 78203d4, deployed); maxTotalBytes stays 262144. Every mention of a 32768-byte body in this ADR describes the earlier bound. mcp-skill re-checks none of it: its own cap is _SKILL_MD_MAX_BYTES = 262144 on the whole SKILL.md (Scripts/mcp-skill.py:577), so a 66 KB body loads whole, sanitized, untruncated, and no change was needed in mcp-skill or mcp-proxy. The first user is the household humanizer skill (one 33965-byte SKILL.md). The figure is taken from the peer, not read in this repo.
+
+## Addendum (2026-12-02): image resources for allowlisted skills, a per-skill out/ cap override, and the proxy frame limit passed by environment
+
+Shipped in `e9f387e` (R-0069 task-073/074). Three servers changed; the four-layer shape, the same-uid trust model and the KD-17 chain are unchanged. The shape is on [[mcp-skill]], [[mcp-sandbox]] and [[mcp-proxy]].
+
+### What changed
+
+- **mcp-skill: `--image-skill TIER:SKILL`.** A repeatable allowlist, empty by default; an invalid or repeated entry refuses start, naming its position, never its text `Scripts/mcp-skill.py:_parse_image_skills`. For a listed `(tier, skill)` only, a `.png` out file is also emitted as an `image/png` blob resource and a `.jpg`/`.jpeg` as `image/jpeg`, beside the document types of the 2026-11-09 addendum `Scripts/mcp-skill.py:_IMAGE_TYPES` `Scripts/mcp-skill.py:_doc_block`. `.json` is in neither map and is never emitted. Every other skill keeps exactly the document allowlist.
+- **mcp-skill: every `run_script` names its skill.** The member `skill` is `"<tier>/<name>"`, built from the resolved skill `Scripts/mcp-skill.py:_run_resolved`. The out files shown in the text part rose to 128, the override ceiling `Scripts/mcp-skill.py:_RUN_OUT_FILES_SHOWN`.
+- **mcp-sandbox: `skill_out_overrides`.** An optional config list of exact `{tier, skill, max_out_bytes, max_out_files}` entries (at most 20 MiB and 128 files; a wildcard cannot be spelled, a duplicate pair and an unknown key are refused) that raises only those two caps for that one skill `Scripts/mcp-sandbox.py:_cfg_skill_out` `Scripts/mcp-sandbox.py:_out_limits`. An entry is priced by the A9 formula against its own bound, `_OVERRIDE_RESPONSE_BOUND` (64 MiB, equal to mcp-proxy's default frame); the process-wide bound stays 16 MiB. `run_script` takes the optional `skill` member, refused when malformed `Scripts/mcp-sandbox.py:_validate_skill`, and `capabilities` reports `skillOutOverrides` `Scripts/mcp-sandbox.py:capabilities`.
+- **The answer cap follows the grant.** mcp-skill reads an answer under `_RUNNER_OVERRIDE_RESPONSE_BOUND` (a hand copy of the 64 MiB) plus the 64 KiB framing allowance only for a `run_script` whose `skill` is on `--image-skill`; `initialize` and every other answer keep 16 MiB + 64 KiB `Scripts/mcp-skill.py:_runner_answer_cap`. Zoltán approved the 64 MiB + 64 KiB cap for `--image-skill` runs only.
+
+### The security review and its fix round
+
+Code-mode security review 20261202-121500, verdict APPROVE. Two findings were fixed, each red first:
+
+- **F2, an image typed by its extension only.** A text file (SVG, HTML) renamed to `.png` would have gone out as `image/png`. An image is now emitted only when its decoded bytes start with its extension's signature `Scripts/mcp-skill.py:_IMAGE_MAGIC`; a mismatch, or content shorter than the signature, is not emitted and the text part says so with a fixed reason, never a byte of the content. Bytes after the signature are not inspected. Rows `mcp_skill:P13`-`P16`, 3 of 4 red first.
+- **F6, the override bound assumed the proxy's default frame.** A reply line over the proxy's `frame_limit` kills the child as an oversize frame, and `frame_limit` may be configured down to 1 MiB, so neither reply bound could assume 64 MiB. Owner decision on the mechanism: the proxy passes the frame by environment. mcp-proxy sets `MCP_PROXY_FRAME_LIMIT` in every child's environment to that child's effective frame limit, last, and refuses a child config `env` naming it `Scripts/mcp-proxy.py:build_child_env`. mcp-sandbox reads it before the config: absent, both bounds are unchanged; malformed or outside `_PROXY_FRAME_RANGE`, the start is refused with a message that names the variable and never the value; present, both the process-wide limits and every override are priced against `min(bound, frame)` `Scripts/mcp-sandbox.py:_proxy_frame_limit` `Scripts/mcp-sandbox.py:_reply_bound`. The margin is 0: asyncio's `readuntil` limit excludes the separator, and `_worst_reply` already prices the whole line. Rows `mcp_sandbox:M14`-`M18` (4 of 5 red first, M14 a no-regression guard) and `mcp_proxy:A14`, `B8` (2 of 2 red first); the review round's pins `mcp_sandbox:M19`-`M21` passed on arrival.
+
+### Declared limits, accepted by the owner
+
+- **F1.** The `run_script` `skill` member is caller-asserted; it selects the override caps, and the runner cannot tell mcp-skill from any other holder of the runner token. The runner token is the boundary.
+- **F4.** An allowlisted run's answer, up to 64 MiB, is buffered several times in mcp-skill. Concurrency is bounded by the runner's `limits.max_concurrent`, which is global across all of a member's sessions because each household member has one proxy with one mcp-skill and one mcp-sandbox child (the 2026-10-12 addendum above); the worst case is on the order of `max_concurrent` x ~4 x 64 MiB. No separate semaphore (owner decision).
+- **F5.** The composed reply has no total cap on resources; they are bounded only indirectly, by the answer cap.
+- **F7.** Grants are name-keyed, `tier/skill` on both sides; household publishing is member-approved.
+- **V1.** The environment value is overwritten, not min'd, so a proxy behind a proxy passes its own frame.
+- **V2.** An absent variable means the old behaviour (fail-open). That matters only under an env-clearing wrapper, which the runner deployment does not use.
+- **V3.** The variable is inherited by the whole child subtree, so an inherited low or malformed value can make an unrelated stdio mcp-sandbox, or the test suite's `load_config`, refuse start. The owner kept the environment mechanism as it is.
+
+### Deploy coupling
+
+Deploy mcp-sandbox before mcp-skill: mcp-skill always sends `skill`, and an older runner refuses the unknown member. The runner proxy's `frame_limit` must be at least the 64 MiB override worst case; the proxy default of 64 MiB suffices. A skill given an override on the runner but not listed on `--image-skill` keeps mcp-skill's 16 MiB + 64 KiB answer cap.
+
+Counts: `mcp_skill` 136 to 152 (group P, P1-P16), `mcp_sandbox` 197 to 218 (group M, M1-M21), `mcp_proxy` 128 to 130 (A14, B8) `tests/run.py:SUITES`.
