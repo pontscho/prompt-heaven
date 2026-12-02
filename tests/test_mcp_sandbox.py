@@ -168,6 +168,32 @@ the sandbox may reach):
      no "network"): capabilities says disabled, no proxy variable, no egress
      member, loopback denied -- today's behaviour.
 
+Rows added by the per-skill out/ cap override (ai-soul R-0069 task-074):
+  M  the optional top-level "skill_out_overrides" list -- each entry
+     {tier, skill, max_out_bytes, max_out_files} raises ONLY the two out/
+     caps for that one (tier, skill), up to 20 MiB / 128 files, and its own
+     worst-case reply (the A9 formula with the override's caps) must fit in
+     _OVERRIDE_RESPONSE_BOUND (64 MiB, pinned at the exact edge); a ceiling
+     breach, a wildcard or malformed skill name, a bad tier, a duplicate
+     pair and an unknown key are refused at load naming the key. run_script's
+     optional `skill` ("<tier>/<skill-name>", sent by mcp-skill) is refused
+     when malformed and selects the override's caps when configured: ~18 MiB
+     across 65 out/ files come back untruncated for the allowlisted skill
+     (in-process collect_out, and M11 live through run_one) while another
+     skill and a run without `skill` stay truncated at the process-wide
+     4 MiB / 16.
+  M14-M18 (security fix round, ts 20261202-121500, F6): behind mcp-proxy
+     the env MCP_PROXY_FRAME_LIMIT caps both reply bounds -- M14 absent is
+     today's runner, M15 a 32 MiB frame refuses an ~18 MiB / 65 override and
+     accepts 4 MiB / 16, M16 a malformed value refuses start (exit 2, one
+     line, never the value), M17 out of the proxy's _FRAME_RANGE refused (the
+     hand copy pinned), M18 a 1 MiB frame caps the process-wide 16 MiB A9.
+  M19-M21 (review round): M19 / M20 the frame cap at its exact edge (a
+     worst reply equal to the frame loads, one byte smaller a frame refuses)
+     on the override and the process-wide path, M21 mcp-proxy's _MAX_FRAME,
+     _OVERRIDE_RESPONSE_BOUND and mcp-skill's _RUNNER_OVERRIDE_RESPONSE_BOUND
+     pinned to one 64 MiB value.
+
 Nested-sandbox INFO path (P23): F6 first runs one control sbx invocation; no
 result plus "sandbox_apply" on its stderr means a nested Seatbelt that refuses
 every profile, and F6 is recorded INFO with the stderr's first 200 chars. The
@@ -226,6 +252,7 @@ GRP_I = "I. live runs"
 GRP_G = "G. startup, plans and refresh"
 GRP_E = "E. escape suite (live)"
 GRP_N = "N. egress proxy (in-process)"
+GRP_M = "M. per-skill out/ cap override"
 
 MIB = 1024 * 1024
 RESPONSE_BOUND = 16 * MIB          # plan section 5: worst case <= 16 MiB
@@ -2085,8 +2112,9 @@ def _run_macho(suite, fx):
 # Every row carries an accepted control beside its refusals, so a stub that
 # refuses everything fails it as surely as one that accepts everything.
 
+# `skill` joined with the per-skill out/ cap override (group M, R-0069 task-074).
 _RUN_MEMBERS = frozenset({"files", "entry", "interpreter", "args", "stdin",
-                          "timeoutMs"})
+                          "timeoutMs", "skill"})
 _HEALTHY = frozenset({"python3"})
 # Limits for group C, small enough to cross every cap with a few bytes.
 _C_LIMITS = dict(timeout_ms=3000, max_timeout_ms=5000, max_files=4,
@@ -9659,6 +9687,718 @@ def _run_e_risk(suite, fx, live):
 
 
 # ---------------------------------------------------------------------------
+# M: per-skill out/ cap override (in-process; M11 live, ai-soul R-0069 task-074)
+# ---------------------------------------------------------------------------
+# The contract these rows hold the server to:
+#   the optional top-level config key "skill_out_overrides": a list of
+#       {"tier", "skill", "max_out_bytes", "max_out_files"} (all four
+#       required, nothing else), tier "household" | "private", skill one
+#       mcp-skill name component ([a-z0-9][a-z0-9._-]{0,63}), max_out_bytes
+#       0..20 MiB, max_out_files 0..128, no (tier, skill) twice; every
+#       refusal a ConfigError naming "skill_out_overrides[<i>]..." (P8);
+#   _OVERRIDE_RESPONSE_BOUND = 64 MiB: the A9 worst case with the override's
+#       two caps and the process-wide streams must fit in it;
+#   run_script's optional `skill` member "<tier>/<skill-name>", refused
+#       invalid_params naming "skill" when malformed;
+#   _out_limits(cfg, req) -> the Limits collect_out uses for that run: the
+#       process-wide limits with ONLY max_out_bytes / max_out_files replaced
+#       when req names a configured override, cfg.limits otherwise.
+
+M_BOUND = 64 * MIB                 # _OVERRIDE_RESPONSE_BOUND
+M_BYTES_MAX = 20 * MIB             # an override's max_out_bytes ceiling
+M_FILES_MAX = 128                  # an override's max_out_files ceiling
+M_SKILL = "household/documents"
+M_OVERRIDE = {"tier": "household", "skill": "documents",
+              "max_out_bytes": M_BYTES_MAX, "max_out_files": M_FILES_MAX}
+M_GLOBAL = dict(max_out_bytes=4 * MIB, max_out_files=16)
+M_FILES = 65                       # ai-soul images.runnerMaxOutFiles default
+M_FILE_BYTES = 18 * MIB // M_FILES  # 65 files, ~18 MiB in total
+# A9 at the override bound, 20 MiB / 128 files: 26 x S + 63 815 680 <= 64 MiB
+# holds up to stdout = stderr = S = 126 660 (67 108 840), not at 126 661.
+M_EDGE_STREAM = 126660
+_M_ABSENT = object()
+# F6 (security fix round, ts 20261202-121500): mcp-proxy passes each child
+# its frame_limit in MCP_PROXY_FRAME_LIMIT; the runner caps both reply bounds
+# by it. A config whose A9 worst case (13 x 32 KiB streams + 3 x 64 KiB out
+# + 4 files x 6912 + 16 KiB = 666 624 bytes) fits under a 1 MiB frame.
+PROXY_SERVER = H.repo_path("Scripts", "mcp-proxy.py")
+SKILL_SERVER = H.repo_path("Scripts", "mcp-skill.py")
+M_FRAME_ENV = "MCP_PROXY_FRAME_LIMIT"
+M_LOW_FRAME_LIMITS = dict(stdout_bytes=16 * 1024, stderr_bytes=16 * 1024,
+                          max_out_bytes=64 * 1024, max_out_files=4)
+
+
+class _m_frame_env(object):
+    """Set (a str) or remove (None) MCP_PROXY_FRAME_LIMIT for the block; the
+    previous value is restored on exit."""
+
+    def __init__(self, value):
+        self.value = value
+        self.saved = None
+
+    def __enter__(self):
+        self.saved = os.environ.get(M_FRAME_ENV)
+        if self.value is None:
+            os.environ.pop(M_FRAME_ENV, None)
+        else:
+            os.environ[M_FRAME_ENV] = self.value
+        return self
+
+    def __exit__(self, *exc):
+        if self.saved is None:
+            os.environ.pop(M_FRAME_ENV, None)
+        else:
+            os.environ[M_FRAME_ENV] = self.saved
+        return False
+
+
+def _m_mod():
+    """The server held to the override names; their absence is the stated
+    RED reason, never an AttributeError."""
+    mod = _mod()
+    missing = [n for n in ("_out_limits", "_OVERRIDE_RESPONSE_BOUND")
+               if not hasattr(mod, n)]
+    if missing:
+        raise _Red("Scripts/mcp-sandbox.py has no %s (the per-skill out/ cap "
+                   "override, R-0069 task-074, not implemented)"
+                   % ", ".join(missing))
+    return mod
+
+
+def _m_render(fx, label, overrides=_M_ABSENT, interpreters=None, **limits):
+    """A config with the process-wide out/ caps at 4 MiB / 16, `limits` on
+    top, and "skill_out_overrides" set to `overrides` unless absent."""
+    def mutate(obj):
+        obj["limits"].update(M_GLOBAL)
+        obj["limits"].update(limits)
+        if overrides is not _M_ABSENT:
+            obj["skill_out_overrides"] = overrides
+    if interpreters is None:
+        interpreters = _interpreters(full=False)
+    return fx.render(label, interpreters=interpreters, mutate=mutate)
+
+
+def _m_override(**over):
+    out = dict(M_OVERRIDE)
+    out.update(over)
+    return out
+
+
+def _m_req(mod, cfg, skill=_M_ABSENT, interpreter="python3", healthy=None,
+           files=None):
+    params = {"files": files or [dict(_MAIN)],
+              "entry": (files or [_MAIN])[0]["path"],
+              "interpreter": interpreter}
+    if skill is not _M_ABSENT:
+        params["skill"] = skill
+    return mod.validate_run_params(params, cfg, healthy or _HEALTHY)
+
+
+def _m_caps(lim):
+    return (getattr(lim, "max_out_bytes", None),
+            getattr(lim, "max_out_files", None))
+
+
+def _m_other_limits_same(mod, cfg, lim, label, problems):
+    """Every limit but the two out/ caps must be the process-wide value."""
+    if not isinstance(lim, mod.Limits):
+        problems.append("%s: _out_limits returned %s, want Limits"
+                        % (label, type(lim).__name__))
+        return
+    a = lim._replace(max_out_bytes=0, max_out_files=0)
+    b = cfg.limits._replace(max_out_bytes=0, max_out_files=0)
+    if a != b:
+        problems.append("%s: a limit other than the out/ caps moved" % label)
+
+
+def _m_refused_rows(mod, fx, label, entries, problems, names, not_values=()):
+    """Each value in `entries` (a whole "skill_out_overrides" value) must be
+    refused naming every key in `names`."""
+    msgs = []
+    for i, value in enumerate(entries):
+        msg = _refuses(mod, _m_render(fx, "%s-%d" % (label, i),
+                                      overrides=value),
+                       "%s #%d" % (label, i), problems, names=names,
+                       not_values=not_values)
+        msgs.append(msg)
+    return msgs
+
+
+def _m_sum_bytes(files):
+    total = 0
+    for item in files:
+        content = item.get("content", "")
+        total += (len(content.encode("utf-8")) if item.get("encoding") == "utf8"
+                  else len(base64.b64decode(content)))
+    return total
+
+
+def _m_check_out(files, truncated, label, problems, want_all):
+    """`want_all`: all M_FILES files, untruncated; else the process-wide
+    4 MiB / 16 cut with outFilesTruncated."""
+    if not isinstance(files, list):
+        problems.append("%s: outFiles %r is not a list" % (label, type(files)))
+        return "?"
+    total = _m_sum_bytes(files)
+    if want_all:
+        if truncated is not False or len(files) != M_FILES \
+                or total != M_FILES * M_FILE_BYTES:
+            problems.append("%s: %d files, %d bytes, truncated %r; want %d "
+                            "files, %d bytes, not truncated"
+                            % (label, len(files), total, truncated, M_FILES,
+                               M_FILES * M_FILE_BYTES))
+    elif truncated is not True or len(files) > 16 or total > 4 * MIB:
+        problems.append("%s: %d files, %d bytes, truncated %r; want the "
+                        "process-wide 4 MiB / 16 cut, truncated"
+                        % (label, len(files), total, truncated))
+    return "%d files, %d bytes, truncated %r" % (len(files), total, truncated)
+
+
+def _run_m(suite, fx):
+    def override_loads():
+        """M1: a valid override loads; the process-wide limits stay; the
+        override replaces only the two out/ caps for that one skill."""
+        mod = _m_mod()
+        problems = []
+        cfg = _accepts(mod, _m_render(fx, "m1", overrides=[
+            M_OVERRIDE, _m_override(tier="private", skill="notes_v2.x-y",
+                                    max_out_bytes=5 * MIB, max_out_files=20)]),
+            "two overrides", problems)
+        lines = []
+        if cfg is not None:
+            if _m_caps(cfg.limits) != (4 * MIB, 16):
+                problems.append("process-wide out/ caps %r, want (4 MiB, 16)"
+                                % (_m_caps(cfg.limits),))
+            for skill, want in ((M_SKILL, (M_BYTES_MAX, M_FILES_MAX)),
+                                ("private/notes_v2.x-y", (5 * MIB, 20)),
+                                ("private/documents", (4 * MIB, 16)),
+                                ("household/other", (4 * MIB, 16)),
+                                (_M_ABSENT, (4 * MIB, 16))):
+                lim = mod._out_limits(cfg, _m_req(mod, cfg, skill))
+                if _m_caps(lim) != want:
+                    problems.append("skill %r: out caps %r, want %r"
+                                    % (skill if skill is not _M_ABSENT
+                                       else "(none)", _m_caps(lim), want))
+                _m_other_limits_same(mod, cfg, lim, str(skill), problems)
+                lines.append("%-22s: %r" % (skill if skill is not _M_ABSENT
+                                            else "(none)", _m_caps(lim)))
+        empty = _accepts(mod, _m_render(fx, "m1-empty", overrides=[]),
+                         "an empty list", problems)
+        if empty is not None:
+            lim = mod._out_limits(empty, _m_req(mod, empty, M_SKILL))
+            if lim != empty.limits:
+                problems.append("empty list: the skill's limits are not the "
+                                "process-wide ones")
+        return problems, lines
+    _guard(suite, GRP_M, "M1 override-loads-and-replaces-only-out-caps",
+           override_loads)
+
+    def bytes_ceiling():
+        """M2: max_out_bytes 0..20 MiB (20 MiB accepted beside 20 MiB + 1)."""
+        mod = _m_mod()
+        problems = []
+        _accepts(mod, _m_render(fx, "m2-ok", overrides=[M_OVERRIDE]),
+                 "20 MiB control", problems)
+        _accepts(mod, _m_render(fx, "m2-zero", overrides=[
+            _m_override(max_out_bytes=0)]), "0 control", problems)
+        msgs = _m_refused_rows(
+            mod, fx, "m2", [[_m_override(max_out_bytes=v)]
+                            for v in (M_BYTES_MAX + 1, -1, "1", True, 1.0)],
+            problems, ("skill_out_overrides[0].max_out_bytes",))
+        return problems, ["refusal     : %r" % (msgs[0],)]
+    _guard(suite, GRP_M, "M2 override-bytes-above-20MiB-refused", bytes_ceiling)
+
+    def files_ceiling():
+        """M3: max_out_files 0..128 (128 accepted beside 129)."""
+        mod = _m_mod()
+        problems = []
+        _accepts(mod, _m_render(fx, "m3-ok", overrides=[M_OVERRIDE]),
+                 "128 control", problems)
+        msgs = _m_refused_rows(
+            mod, fx, "m3", [[_m_override(max_out_files=v)]
+                            for v in (M_FILES_MAX + 1, -1, "2", False)],
+            problems, ("skill_out_overrides[0].max_out_files",))
+        return problems, ["refusal     : %r" % (msgs[0],)]
+    _guard(suite, GRP_M, "M3 override-files-above-128-refused", files_ceiling)
+
+    def wildcard_skill():
+        """M4: the skill is one exact name -- no wildcard, glob, empty,
+        upper-case, path or non-string; the refusal never echoes it."""
+        mod = _m_mod()
+        problems = []
+        _accepts(mod, _m_render(fx, "m4-ok", overrides=[
+            _m_override(skill="m4zq.v2_x-y")]), "exact-name control",
+            problems)
+        msgs = _m_refused_rows(
+            mod, fx, "m4", [[_m_override(skill=v)] for v in (
+                "*", "", "m4zq*", "m4zq?", "[m4zq]", "M4ZQ", "m4zq/x",
+                ".m4zq", "-m4zq", "m4zq" + "x" * 64, 5, None)],
+            problems, ("skill_out_overrides[0].skill",),
+            not_values=("m4zq",))
+        return problems, ["refusal     : %r" % (msgs[0],)]
+    _guard(suite, GRP_M, "M4 override-wildcard-skill-refused", wildcard_skill)
+
+    def duplicate_pair():
+        """M5: one (tier, skill) at most once; the same name in the other
+        tier is a different pair."""
+        mod = _m_mod()
+        problems = []
+        _accepts(mod, _m_render(fx, "m5-ok", overrides=[
+            M_OVERRIDE, _m_override(tier="private")]),
+            "same skill, two tiers", problems)
+        msgs = _m_refused_rows(
+            mod, fx, "m5", [[M_OVERRIDE, _m_override(max_out_files=3)]],
+            problems, ("skill_out_overrides[1]", "duplicate"))
+        return problems, ["refusal     : %r" % (msgs[0],)]
+    _guard(suite, GRP_M, "M5 override-duplicate-pair-refused", duplicate_pair)
+
+    def unknown_key():
+        """M6: the entry's keys are exactly the four; the value is a list of
+        objects, at most 16 entries."""
+        mod = _m_mod()
+        problems = []
+        msgs = _m_refused_rows(
+            mod, fx, "m6-unknown", [[_m_override(max_stdout_bytes=1)]],
+            problems, ("skill_out_overrides[0]", "max_stdout_bytes"))
+        missing = dict(M_OVERRIDE)
+        del missing["max_out_files"]
+        msgs += _m_refused_rows(mod, fx, "m6-missing", [[missing]], problems,
+                                ("skill_out_overrides[0]", "max_out_files"))
+        msgs += _m_refused_rows(mod, fx, "m6-shape",
+                                [{}, "x", None, M_OVERRIDE], problems,
+                                ("skill_out_overrides",))
+        msgs += _m_refused_rows(mod, fx, "m6-entry", [["x"], [None]],
+                                problems, ("skill_out_overrides[0]",))
+        many = [_m_override(skill="s%02d" % i) for i in range(17)]
+        msgs += _m_refused_rows(mod, fx, "m6-many", [many], problems,
+                                ("skill_out_overrides",))
+        _accepts(mod, _m_render(fx, "m6-16", overrides=many[:16]),
+                 "16 entries", problems)
+        return problems, ["refusal     : %r" % (msgs[0],)]
+    _guard(suite, GRP_M, "M6 override-unknown-key-and-shape-refused",
+           unknown_key)
+
+    def bad_tier():
+        """M7: tier is household or private, exactly."""
+        mod = _m_mod()
+        problems = []
+        _accepts(mod, _m_render(fx, "m7-ok", overrides=[
+            _m_override(tier="private")]), "private control", problems)
+        msgs = _m_refused_rows(
+            mod, fx, "m7", [[_m_override(tier=v)] for v in (
+                "public", "", "Household", "household ", "*", 1, None)],
+            problems, ("skill_out_overrides[0].tier",))
+        return problems, ["refusal     : %r" % (msgs[0],)]
+    _guard(suite, GRP_M, "M7 override-bad-tier-refused", bad_tier)
+
+    def override_a9():
+        """M8: the override's worst-case reply (A9 with its two caps and the
+        process-wide streams) must fit in 64 MiB -- pinned at the exact
+        edge; the process-wide A9 stays at 16 MiB."""
+        mod = _m_mod()
+        problems = []
+        if mod._OVERRIDE_RESPONSE_BOUND != M_BOUND:
+            problems.append("_OVERRIDE_RESPONSE_BOUND %r, want %d"
+                            % (mod._OVERRIDE_RESPONSE_BOUND, M_BOUND))
+        if mod._RESPONSE_BOUND != RESPONSE_BOUND:
+            problems.append("_RESPONSE_BOUND %r moved, want %d"
+                            % (mod._RESPONSE_BOUND, RESPONSE_BOUND))
+        _accepts(mod, _m_render(fx, "m8-edge", overrides=[M_OVERRIDE],
+                                stdout_bytes=M_EDGE_STREAM,
+                                stderr_bytes=M_EDGE_STREAM),
+                 "stream %d (A9 67108840)" % M_EDGE_STREAM, problems)
+        msg = _refuses(mod, _m_render(fx, "m8-over", overrides=[M_OVERRIDE],
+                                      stdout_bytes=M_EDGE_STREAM + 1,
+                                      stderr_bytes=M_EDGE_STREAM + 1),
+                       "stream %d (A9 67108866)" % (M_EDGE_STREAM + 1),
+                       problems, names=("skill_out_overrides[0]",),
+                       not_values=("limits:",))
+        # The same streams without the override are inside the 16 MiB A9:
+        # the refusal above is the override's bound, not the global one.
+        # (Streams the global A9 refuses -- above ~162 KiB each at 4 MiB /
+        # 16 -- never reach the override check.)
+        _accepts(mod, _m_render(fx, "m8-none", stdout_bytes=M_EDGE_STREAM + 1,
+                                stderr_bytes=M_EDGE_STREAM + 1),
+                 "the same streams, no override", problems)
+        # A smaller override fits the same streams.
+        _accepts(mod, _m_render(fx, "m8-small", overrides=[
+            _m_override(max_out_bytes=18 * MIB, max_out_files=65)],
+            stdout_bytes=M_EDGE_STREAM + 1, stderr_bytes=M_EDGE_STREAM + 1),
+            "18 MiB / 65 at the same streams", problems)
+        return problems, ["refusal     : %r" % (msg,)]
+    _guard(suite, GRP_M, "M8 override-worst-reply-above-64MiB-refused",
+           override_a9)
+
+    def run_skill_param():
+        """M9: run_script's skill is "<tier>/<skill-name>" or refused
+        invalid_params naming skill; a well-formed unconfigured skill runs
+        under the process-wide caps."""
+        mod = _m_mod()
+        problems = []
+        cfg = mod.load_config(_m_render(fx, "m9", overrides=[M_OVERRIDE]))
+        msg = None
+        for value in ("documents", "household/", "/documents", "a/b/c",
+                      "household/documents/x", "public/documents",
+                      "household/m4zq*", "Household/documents", "",
+                      "household//documents", 7, None, True,
+                      ["household", "documents"]):
+            params = {"files": [dict(_MAIN)], "entry": "main.py",
+                      "interpreter": "python3", "skill": value}
+            got = _v_refused(mod, cfg, params, "skill %r" % (value,),
+                             problems, names=("skill",),
+                             secrets=("m4zq",))
+            msg = msg or got
+        for value in (M_SKILL, "private/other"):
+            params = {"files": [dict(_MAIN)], "entry": "main.py",
+                      "interpreter": "python3", "skill": value}
+            req = _v_accepted(mod, cfg, params, "control %r" % value,
+                              problems)
+            if req is not None and value == "private/other" and \
+                    mod._out_limits(cfg, req) != cfg.limits:
+                problems.append("an unconfigured skill did not get the "
+                                "process-wide limits")
+        return problems, ["refusal     : %r" % (msg,)]
+    _guard(suite, GRP_M, "M9 run-skill-param-malformed-refused",
+           run_skill_param)
+
+    def collect_by_skill():
+        """M10: one out/ of 65 files, ~18 MiB, collected under each run's
+        caps: all of it for the allowlisted skill, the 4 MiB / 16 cut for
+        another skill and for a run without skill."""
+        mod = _m_mod()
+        _h_mod()
+        problems = []
+        cfg = mod.load_config(_m_render(fx, "m10", overrides=[M_OVERRIDE]))
+        root = _Root(mod, cfg.work_root)
+        lines = []
+        try:
+            name, wd_fd = mod.create_workdir(root.root_fd)
+            try:
+                out = os.path.join(root.path, name, "out")
+                for i in range(M_FILES):
+                    _write(os.path.join(out, "f%02d.txt" % i),
+                           b"m" * M_FILE_BYTES)
+                for label, skill, want_all in (
+                        ("allowlisted", M_SKILL, True),
+                        ("other skill", "household/other", False),
+                        ("no skill", _M_ABSENT, False)):
+                    lim = mod._out_limits(cfg, _m_req(mod, cfg, skill))
+                    started = time.monotonic()
+                    files, truncated = mod.collect_out(wd_fd, lim)
+                    took = time.monotonic() - started
+                    got = _m_check_out(files, truncated, label, problems,
+                                       want_all)
+                    lines.append("%-12s: %s (%.2fs)" % (label, got, took))
+            finally:
+                os.close(wd_fd)
+            _remove_ok(mod, root, name, "workdir", problems)
+            problems.extend(root.residue())
+        finally:
+            root.close()
+            root.scrub()
+        return problems, lines
+    _guard(suite, GRP_M, "M10 collect-out-caps-by-skill", collect_by_skill)
+
+    def live_by_skill():
+        """M11: the same through run_one and the real sbx (bash): the
+        allowlisted skill gets ~18 MiB across 65 files untruncated, another
+        skill and a run without skill in the same runner stay at 4 MiB / 16."""
+        mod = _m_mod()
+        _runner_mod()
+        if sys.platform != "darwin":
+            raise _Info("live run through the real sbx: macOS only")
+        nested = _nested_seatbelt(fx)
+        if nested:
+            raise _Info(nested)
+        if not os.path.isfile("/bin/bash"):
+            raise _Info("no /bin/bash on this host")
+        problems = []
+        cfg = mod.load_config(_m_render(
+            fx, "m11", overrides=[M_OVERRIDE],
+            interpreters={"bash": {"path": "/bin/bash"}}))
+        root = _Root(mod, cfg.work_root)
+        lines = []
+        saved = []
+        try:
+            state = mod.RunnerState(cfg, root.root_fd, root.lock_fd, root.q_fd)
+            _patch(mod, saved, "_STATE", state)
+            state.plan_all(time.monotonic() + mod._STARTUP_PLANS_DEADLINE_S)
+            script = ("s=$(printf '%%*s' %d '')\n"
+                      "for ((i=0; i<%d; i++)); do\n"
+                      "  printf '%%s' \"$s\" > \"$OUT/f$i.txt\"\n"
+                      "done\n"
+                      "echo m11\n" % (M_FILE_BYTES, M_FILES))
+            files = [{"path": "main.sh", "content": script}]
+            for label, skill, want_all in (("allowlisted", M_SKILL, True),
+                                           ("other skill", "household/other",
+                                            False),
+                                           ("no skill", _M_ABSENT, False)):
+                req = _m_req(mod, cfg, skill, interpreter="bash",
+                             healthy=state.plan_cache.admitted(), files=files)
+                started = time.monotonic()
+                res, exc, alive = _in_thread(lambda: mod.run_one(req),
+                                             RUN_TIMEOUT)
+                took = time.monotonic() - started
+                if not _run_ok(res, exc, alive, "m11", label, problems):
+                    break
+                body = _run_body(res)
+                got = _m_check_out(body.get("outFiles"),
+                                   body.get("outFilesTruncated"), label,
+                                   problems, want_all)
+                lines.append("%-12s: %s (%.2fs)" % (label, got, took))
+            problems.extend(root.residue())
+        finally:
+            _restore(mod, saved)
+            root.close()
+            root.scrub()
+        return problems, lines
+    _guard(suite, GRP_M, "M11 live-run-out-caps-by-skill", live_by_skill)
+
+    def default_unchanged():
+        """M12: no "skill_out_overrides" is today's runner -- every run, a
+        skill-named one included, gets cfg.limits; and an override never
+        loosens the process-wide A9 (4 MiB + 1 is still refused)."""
+        mod = _m_mod()
+        problems = []
+        cfg = _accepts(mod, _m_render(fx, "m12"), "no override key",
+                       problems)
+        if cfg is not None:
+            for skill in (M_SKILL, _M_ABSENT):
+                if mod._out_limits(cfg, _m_req(mod, cfg, skill)) != cfg.limits:
+                    problems.append("skill %r: not the process-wide limits"
+                                    % (skill,))
+        _refuses(mod, _m_render(fx, "m12-global", overrides=[M_OVERRIDE],
+                                max_out_bytes=4 * MIB + 1),
+                 "process-wide max_out_bytes 4 MiB + 1", problems,
+                 names=("limits.max_out_bytes",))
+        _refuses(mod, _m_render(fx, "m12-files", overrides=[M_OVERRIDE],
+                                max_out_files=65),
+                 "process-wide max_out_files 65", problems,
+                 names=("limits.max_out_files",))
+        return problems, []
+    _guard(suite, GRP_M, "M12 default-config-unchanged", default_unchanged)
+
+    def described():
+        """M13: skill is a run_script member, named in the tool description
+        as set by the skill server."""
+        mod = _m_mod()
+        problems = []
+        if "skill" not in mod._RUN_PARAMS:
+            problems.append("_RUN_PARAMS lacks skill")
+        desc = mod.SANDBOX_CALL_TOOL.get("description", "")
+        if "skill?" not in desc or "skill server" not in desc:
+            problems.append("the sandbox_call description does not name "
+                            "skill? as set by the skill server")
+        return problems, []
+    _guard(suite, GRP_M, "M13 skill-param-described", described)
+
+    # ----- security fix round (ts 20261202-121500, F6): behind mcp-proxy the
+    # reply bounds are also capped by the proxy's frame_limit, which the
+    # proxy passes in MCP_PROXY_FRAME_LIMIT -----
+
+    def frame_env_absent():
+        """M14: with MCP_PROXY_FRAME_LIMIT absent (plain stdio, no proxy)
+        today's bounds hold: the 20 MiB / 128 override at the 64 MiB edge
+        loads, one stream byte more is refused as before."""
+        mod = _m_mod()
+        problems = []
+        with _m_frame_env(None):
+            _accepts(mod, _m_render(fx, "m14-edge", overrides=[M_OVERRIDE],
+                                    stdout_bytes=M_EDGE_STREAM,
+                                    stderr_bytes=M_EDGE_STREAM),
+                     "no env, override at the 64 MiB edge", problems)
+            _refuses(mod, _m_render(fx, "m14-over", overrides=[M_OVERRIDE],
+                                    stdout_bytes=M_EDGE_STREAM + 1,
+                                    stderr_bytes=M_EDGE_STREAM + 1),
+                     "no env, one past the edge", problems,
+                     names=("skill_out_overrides[0]", str(M_BOUND)))
+        return problems, []
+    _guard(suite, GRP_M, "M14 frame-env-absent-unchanged", frame_env_absent)
+
+    def frame_env_caps_override():
+        """M15: MCP_PROXY_FRAME_LIMIT=32 MiB refuses an ~18 MiB / 65 file
+        override (worst case above 32 MiB) naming the entry and the env
+        variable, never echoing the value; a 4 MiB / 16 override (worst case
+        inside 16 MiB) loads, and so does the 18 MiB one with no env."""
+        mod = _m_mod()
+        problems = []
+        big = _m_override(max_out_bytes=18 * MIB, max_out_files=M_FILES)
+        with _m_frame_env(str(32 * MIB)):
+            msg = _refuses(mod, _m_render(fx, "m15-big", overrides=[big]),
+                           "32 MiB frame, 18 MiB / 65 override", problems,
+                           names=("skill_out_overrides[0]",
+                                  "MCP_PROXY_FRAME_LIMIT"),
+                           not_values=(str(32 * MIB),))
+            _accepts(mod, _m_render(fx, "m15-small", overrides=[
+                _m_override(max_out_bytes=4 * MIB, max_out_files=16)]),
+                "32 MiB frame, 4 MiB / 16 override", problems)
+        with _m_frame_env(None):
+            _accepts(mod, _m_render(fx, "m15-noenv", overrides=[big]),
+                     "no env, 18 MiB / 65 override", problems)
+        return problems, ["refusal     : %r" % (msg,)]
+    _guard(suite, GRP_M, "M15 frame-env-caps-override-reply", frame_env_caps_override)
+
+    def frame_env_malformed():
+        """M16: a malformed MCP_PROXY_FRAME_LIMIT refuses the config (start
+        refused, one line naming the variable, never the value)."""
+        mod = _m_mod()
+        problems = []
+        msg = None
+        for value in ("", "abc", "32M", " 33554432", "33554432 ", "+33554432",
+                      "-33554432", "0x2000000", "3.3e7", "33554432.0",
+                      "033554432", "٣٣554432", "33_554_432"):
+            with _m_frame_env(value):
+                got = _refuses(mod, _m_render(fx, "m16"),
+                               "MCP_PROXY_FRAME_LIMIT=%r" % (value,), problems,
+                               names=("MCP_PROXY_FRAME_LIMIT",),
+                               not_values=tuple(v for v in (value.strip(),)
+                                                if len(v) > 2))
+            msg = msg or got
+        # The same refusal through the real start: exit 2, one stderr line.
+        with _m_frame_env("tf-not-a-number"):
+            proc = subprocess.run(
+                [sys.executable, "-B", SERVER, "--config", _m_render(fx, "m16-start")],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, timeout=60, env=dict(os.environ))
+        err = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+        if proc.returncode != 2:
+            problems.append("start: exit %r, want 2" % (proc.returncode,))
+        if len(err) != 1 or "MCP_PROXY_FRAME_LIMIT" not in err[0] \
+                or "tf-not-a-number" in err[0]:
+            problems.append("start: stderr %r, want one line naming the "
+                            "variable, not the value" % (err[-3:],))
+        return problems, ["refusal     : %r" % (msg,)]
+    _guard(suite, GRP_M, "M16 frame-env-malformed-refuses-start", frame_env_malformed)
+
+    def frame_env_range():
+        """M17: MCP_PROXY_FRAME_LIMIT outside mcp-proxy's frame_limit range
+        is refused at both edges (the edges themselves are accepted as
+        values); the runner's range is the proxy's _FRAME_RANGE."""
+        mod = _m_mod()
+        problems = []
+        proxy = H.load_module_from_path("ph_proxy_m17", PROXY_SERVER)
+        lo, hi = proxy._FRAME_RANGE
+        if getattr(mod, "_PROXY_FRAME_RANGE", None) != (lo, hi):
+            problems.append("_PROXY_FRAME_RANGE %r, want mcp-proxy's %r"
+                            % (getattr(mod, "_PROXY_FRAME_RANGE", None),
+                               (lo, hi)))
+        for value in (0, 1, lo - 1, hi + 1, 10 ** 12):
+            with _m_frame_env(str(value)):
+                _refuses(mod, _m_render(fx, "m17"),
+                         "MCP_PROXY_FRAME_LIMIT=%d" % value, problems,
+                         names=("MCP_PROXY_FRAME_LIMIT",))
+        # hi: everything fits; lo: the edge parses (the refusal, if any, is
+        # the reply bound, never the range -- see M18).
+        with _m_frame_env(str(hi)):
+            _accepts(mod, _m_render(fx, "m17-hi", overrides=[M_OVERRIDE]),
+                     "MCP_PROXY_FRAME_LIMIT=%d" % hi, problems)
+        with _m_frame_env(str(lo)):
+            _accepts(mod, _m_render(fx, "m17-lo", **M_LOW_FRAME_LIMITS),
+                     "MCP_PROXY_FRAME_LIMIT=%d, a small config" % lo, problems)
+        return problems, ["range       : %d..%d" % (lo, hi)]
+    _guard(suite, GRP_M, "M17 frame-env-out-of-range-refused", frame_env_range)
+
+    def frame_env_global():
+        """M18: the frame caps the process-wide 16 MiB A9 too: at a 1 MiB
+        frame the 4 MiB / 16 template is refused naming limits and the env
+        variable; a config whose worst case fits under it loads."""
+        mod = _m_mod()
+        problems = []
+        with _m_frame_env(str(MIB)):
+            msg = _refuses(mod, _m_render(fx, "m18-global"),
+                           "1 MiB frame, the 4 MiB / 16 template", problems,
+                           names=("limits", "MCP_PROXY_FRAME_LIMIT"))
+            _accepts(mod, _m_render(fx, "m18-small", **M_LOW_FRAME_LIMITS),
+                     "1 MiB frame, a config inside it", problems)
+        with _m_frame_env(str(32 * MIB)):
+            _accepts(mod, _m_render(fx, "m18-32"),
+                     "32 MiB frame, the template", problems)
+        return problems, ["refusal     : %r" % (msg,)]
+    _guard(suite, GRP_M, "M18 frame-env-caps-process-wide-reply", frame_env_global)
+
+    # ----- review round (V6b, V7): the frame cap at its exact edge on both
+    # paths, and the three 64 MiB constants pinned to one value -----
+
+    def _m_in_range(mod, frame, label, problems):
+        """The edge pair is only meaningful inside the accepted env range."""
+        lo, hi = mod._PROXY_FRAME_RANGE
+        if not lo <= frame - 1 < frame <= hi:
+            problems.append("%s: frame %d..%d outside _PROXY_FRAME_RANGE %r"
+                            % (label, frame - 1, frame, (lo, hi)))
+            return False
+        return True
+
+    def frame_env_override_edge():
+        """M19: with MCP_PROXY_FRAME_LIMIT set, a skill_out_overrides entry
+        whose _worst_reply equals the frame loads, and the same entry under
+        a frame one byte smaller is refused naming the entry and the env
+        variable (the process-wide caps stay far inside both frames)."""
+        mod = _m_mod()
+        problems = []
+        over = _m_override(max_out_bytes=4 * MIB, max_out_files=16)
+        low = M_LOW_FRAME_LIMITS
+        frame = mod._worst_reply(low["stdout_bytes"], low["stderr_bytes"],
+                                 over["max_out_bytes"], over["max_out_files"])
+        glob = mod._worst_reply(low["stdout_bytes"], low["stderr_bytes"],
+                                low["max_out_bytes"], low["max_out_files"])
+        if glob >= frame - 1:
+            problems.append("process-wide worst %d not below the override "
+                            "edge %d" % (glob, frame - 1))
+        if _m_in_range(mod, frame, "M19", problems):
+            with _m_frame_env(str(frame)):
+                _accepts(mod, _m_render(fx, "m19-edge", overrides=[over], **low),
+                         "frame == override worst reply", problems)
+            with _m_frame_env(str(frame - 1)):
+                _refuses(mod, _m_render(fx, "m19-over", overrides=[over], **low),
+                         "frame == override worst reply - 1", problems,
+                         names=("skill_out_overrides[0]", "MCP_PROXY_FRAME_LIMIT"),
+                         not_values=(str(frame - 1),))
+        return problems, ["edge        : %d" % frame]
+    _guard(suite, GRP_M, "M19 frame-env-override-exact-edge", frame_env_override_edge)
+
+    def frame_env_limits_edge():
+        """M20: the same edge pair on the process-wide path (_cfg_limits):
+        limits whose _worst_reply equals the frame load, one byte smaller
+        frame refuses naming limits and the env variable."""
+        mod = _m_mod()
+        problems = []
+        caps = dict(stdout_bytes=16 * 1024, stderr_bytes=16 * 1024,
+                    max_out_bytes=MIB, max_out_files=4)
+        frame = mod._worst_reply(caps["stdout_bytes"], caps["stderr_bytes"],
+                                 caps["max_out_bytes"], caps["max_out_files"])
+        if _m_in_range(mod, frame, "M20", problems):
+            with _m_frame_env(str(frame)):
+                _accepts(mod, _m_render(fx, "m20-edge", **caps),
+                         "frame == limits worst reply", problems)
+            with _m_frame_env(str(frame - 1)):
+                _refuses(mod, _m_render(fx, "m20-over", **caps),
+                         "frame == limits worst reply - 1", problems,
+                         names=("limits", "MCP_PROXY_FRAME_LIMIT"),
+                         not_values=(str(frame - 1),))
+        return problems, ["edge        : %d" % frame]
+    _guard(suite, GRP_M, "M20 frame-env-limits-exact-edge", frame_env_limits_edge)
+
+    def bounds_agree():
+        """M21: the three 64 MiB constants are one value -- mcp-proxy's
+        _MAX_FRAME (its default frame), mcp-sandbox's _OVERRIDE_RESPONSE_BOUND
+        and mcp-skill's hand copy _RUNNER_OVERRIDE_RESPONSE_BOUND."""
+        mod = _m_mod()
+        problems = []
+        proxy = H.load_module_from_path("ph_proxy_m21", PROXY_SERVER)
+        skill = H.load_module_from_path("ph_skill_m21", SKILL_SERVER)
+        got = {"mcp-proxy _MAX_FRAME": getattr(proxy, "_MAX_FRAME", None),
+               "mcp-sandbox _OVERRIDE_RESPONSE_BOUND":
+                   getattr(mod, "_OVERRIDE_RESPONSE_BOUND", None),
+               "mcp-skill _RUNNER_OVERRIDE_RESPONSE_BOUND":
+                   getattr(skill, "_RUNNER_OVERRIDE_RESPONSE_BOUND", None)}
+        for name, value in sorted(got.items()):
+            if value != M_BOUND:
+                problems.append("%s is %r, want %d" % (name, value, M_BOUND))
+        return problems, ["values      : %r" % (sorted(got.items()),)]
+    _guard(suite, GRP_M, "M21 frame-and-override-bounds-agree", bounds_agree)
+
+
+# ---------------------------------------------------------------------------
 # driver
 # ---------------------------------------------------------------------------
 
@@ -9675,6 +10415,7 @@ def run(opts=None):
         _run_n(suite, fx)
         _run_f(suite, fx)
         _run_h(suite, fx)
+        _run_m(suite, fx)
         _run_i(suite, fx)
         _run_g(suite, fx)
         _run_e(suite, fx)

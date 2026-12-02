@@ -70,7 +70,8 @@ tf_sample               sends {"id": "s1", "method": "sampling/createMessage"}
                         to the proxy; text is the reply message (JSON)
 tf_ping_proxy           sends {"id": "p1", "method": "ping"}; text is the reply
 tf_pid                  text: the stub's pid
-tf_env {name}           text {"present": name in os.environ}
+tf_env {name}           text {"present": name in os.environ,
+                              "value": os.environ.get(name)}
 tf_spawn_grandchild     ``sleep 600`` in the stub's own process group, all
                         three streams DEVNULL; text: its pid
 tf_error                JSON-RPC error {-32000, "tf boom"}
@@ -288,7 +289,9 @@ def tf_call_tool(state, req_id, params):
     elif fn == "tf_pid":
         tf_text(req_id, str(os.getpid()))
     elif fn == "tf_env":
-        tf_text(req_id, json.dumps({"present": str(fp.get("name")) in os.environ}))
+        name = str(fp.get("name"))
+        tf_text(req_id, json.dumps({"present": name in os.environ,
+                                    "value": os.environ.get(name)}))
     elif fn == "tf_spawn_grandchild":
         proc = subprocess.Popen(["sleep", "600"], stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

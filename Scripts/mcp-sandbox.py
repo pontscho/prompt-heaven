@@ -23,6 +23,12 @@ setting). The config must be a regular file owned by the euid and not group- or
 world-writable; unknown keys are refused at every level and every numeric key
 is range-checked.
 
+The out/ caps are process-wide except where the optional top-level
+"skill_out_overrides" list raises them for one exact (tier, skill) -- up to
+20 MiB / 128 files, its worst-case reply within 64 MiB -- and a run names its
+skill in run_script's `skill` ("<tier>/<skill-name>"), which the skill server
+(mcp-skill) sets (R-0069 task-074).
+
 Usage:
   python3 mcp-sandbox.py --config <path> [--debug] [--log-file <path>]
 """
@@ -442,6 +448,14 @@ class NetworkConfig(NamedTuple):
     internal: Tuple[str, ...] = ()   # exact "IPv4:port" literals admitted without the public-address check
 
 
+class SkillOutOverride(NamedTuple):
+    """One "skill_out_overrides" entry: the out/ caps of one exact skill."""
+    tier: str                        # "household" | "private"
+    skill: str
+    max_out_bytes: int
+    max_out_files: int
+
+
 class SandboxConfig(NamedTuple):
     sbx: str
     work_root: str
@@ -450,6 +464,7 @@ class SandboxConfig(NamedTuple):
     seccomp: str                     # "auto" | "on" | "off"
     log_content: bool
     network: Optional[NetworkConfig] = None   # None: no egress at all
+    skill_out: Tuple[SkillOutOverride, ...] = ()   # (): no override
 
 
 class RunRequest(NamedTuple):
@@ -459,6 +474,7 @@ class RunRequest(NamedTuple):
     args: Tuple[str, ...]
     stdin: Optional[bytes]
     timeout_ms: int
+    skill: Optional[Tuple[str, str]] = None      # (tier, name) from mcp-skill
 
 
 class MachO(NamedTuple):
@@ -667,7 +683,7 @@ _CONFIG_MAX_BYTES = 1 * _MIB
 _CONFIG_KEYS = frozenset({"version", "sbx", "work_root", "seccomp", "log_content",
                           "interpreters", "limits"})
 # Optional top-level keys: absent is today's runner.
-_CONFIG_OPTIONAL_KEYS = frozenset({"network"})
+_CONFIG_OPTIONAL_KEYS = frozenset({"network", "skill_out_overrides"})
 _NETWORK_KEYS = frozenset({"allow", "ports", "nat64", "internal"})
 _NETWORK_ALLOW_MAX = 64
 _NETWORK_INTERNAL_MAX = 16
@@ -721,6 +737,50 @@ _REPLY_BYTE_WORST = 13
 # (base64 needs no JSON escaping) <= 8n/3 + 8. 3 per byte is that 2.67
 # rounded up; the + 8 padding is inside the 256 per-file allowance.
 _OUT_BYTE_WORST = 3
+
+# R-0069 task-074: "skill_out_overrides" raises ONLY max_out_bytes and
+# max_out_files for one exact (tier, skill) -- the operator's allowlist; the
+# skill server (mcp-skill) names the skill of a run in run_script's `skill`.
+# Every other limit stays process-wide. An override has its own ceilings and
+# its own reply bound: the A9 worst case with the override's two caps and
+# the process-wide streams must fit in _OVERRIDE_RESPONSE_BOUND (64 MiB,
+# mcp-proxy's _MAX_FRAME), while the process-wide limits keep the 16 MiB A9.
+# The tier names and the skill-name grammar are mcp-skill's (TIERS,
+# _COMPONENT_RE): one exact name, so no wildcard or glob can be spelled.
+_SKILL_TIERS = ("household", "private")
+_SKILL_NAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+_SKILL_NAME_RULE = "[a-z0-9][a-z0-9._-]{0,63}"
+_OVERRIDE_KEYS = frozenset({"tier", "skill", "max_out_bytes", "max_out_files"})
+_OVERRIDE_MAX = 16
+_OVERRIDE_OUT_BYTES_MAX = 20 * _MIB
+_OVERRIDE_OUT_FILES_MAX = 128
+_OVERRIDE_RESPONSE_BOUND = 64 * _MIB
+
+# Security fix round (ts 20261202-121500, F6): behind mcp-proxy a reply line
+# longer than the proxy's frame_limit (configurable, _PROXY_FRAME_RANGE) is an
+# "oversize frame" that kills this child, so both reply bounds above assume
+# the proxy's default frame. mcp-proxy passes each child its effective frame
+# limit in _PROXY_FRAME_ENV (decimal bytes); when present, load_config parses
+# it strictly and prices the process-wide A9 and every override against
+# min(<bound>, frame - _FRAME_MARGIN). Absent (plain stdio, no proxy): the
+# bounds are unchanged.
+# _PROXY_FRAME_RANGE is a hand copy of mcp-proxy's _FRAME_RANGE (pinned by
+# tests/test_mcp_sandbox.py M17).
+# _FRAME_MARGIN is 0 on purpose: the proxy's StreamReader limit applies to the
+# bytes of one line BEFORE its newline (asyncio readuntil refuses only a
+# separator index above the limit), that line is exactly this server's
+# JSON-RPC reply, serialised ASCII-only (json.dumps' ensure_ascii default, so
+# chars == bytes), and _worst_reply already prices the whole line -- both
+# copies of the result plus 8 KiB per copy for every other member and the
+# JSON-RPC frame (A11 serialises the worst case through the real path). A
+# non-zero margin would also move the documented 64 MiB override edge behind
+# a default-frame proxy, which the original bound was chosen to equal.
+# The process-wide 16 MiB A9 IS capped too: the proxy accepts a frame_limit
+# down to 1 MiB, so a 16 MiB worst case can be over a low frame.
+_PROXY_FRAME_ENV = "MCP_PROXY_FRAME_LIMIT"
+_PROXY_FRAME_RANGE = (1 * _MIB, 512 * _MIB)
+_PROXY_FRAME_RE = re.compile(r"[1-9][0-9]{0,11}\Z")
+_FRAME_MARGIN = 0
 
 # KD-17: every fixed term of the run bound; max_timeout_ms is the one variable.
 _RUN_FIXED_TERMS_S = (_DEGRADED_RETRY_S + _REFRESH_DEADLINE_S + _HARD_DEADLINE_SLACK_S
@@ -870,7 +930,101 @@ def _cfg_interpreters(value: Any) -> Dict[str, InterpreterSpec]:
     return out
 
 
-def _cfg_limits(value: Any) -> Limits:
+def _worst_reply(stdout_bytes: int, stderr_bytes: int, max_out_bytes: int,
+                 max_out_files: int) -> int:
+    """A9: the largest sandbox_call reply these caps allow (see _cfg_limits)."""
+    return (_REPLY_BYTE_WORST * (stdout_bytes + stderr_bytes)
+            + _OUT_BYTE_WORST * max_out_bytes
+            + max_out_files * (_REPLY_BYTE_WORST * _OUT_PATH_MAX_BYTES + 256)
+            + 2 * 8192)
+
+
+def _proxy_frame_limit() -> Optional[int]:
+    """mcp-proxy's frame limit for this child from _PROXY_FRAME_ENV (F6), or
+    None when the variable is absent (plain stdio). Strict: ASCII decimal
+    digits only, no sign, space, leading zero or separator, within
+    _PROXY_FRAME_RANGE; anything else is a ConfigError naming the variable,
+    never its value."""
+    value = os.environ.get(_PROXY_FRAME_ENV)
+    if value is None:
+        return None
+    lo, hi = _PROXY_FRAME_RANGE
+    if not _PROXY_FRAME_RE.match(value) or not lo <= int(value) <= hi:
+        raise ConfigError(f"{_PROXY_FRAME_ENV}: must be a decimal integer in "
+                          f"[{lo}, {hi}] (mcp-proxy's frame limit)")
+    return int(value)
+
+
+def _reply_bound(bound: int, frame: Optional[int]) -> Tuple[int, str]:
+    """(the reply bound to price against, the refusal's "above ..." phrase):
+    `bound` itself, or frame - _FRAME_MARGIN when a proxy frame is known and
+    smaller (F6). The phrase names the variable, never the frame's value."""
+    if frame is None or frame - _FRAME_MARGIN >= bound:
+        return bound, f"above {bound} bytes"
+    return (frame - _FRAME_MARGIN,
+            f"above the frame limit mcp-proxy passed in {_PROXY_FRAME_ENV}")
+
+
+def _cfg_skill_out(value: Any, limits: Limits,
+                   frame: Optional[int] = None) -> Tuple[SkillOutOverride, ...]:
+    """The optional "skill_out_overrides" list (R-0069 task-074).
+
+    Each entry is exactly {tier, skill, max_out_bytes, max_out_files}: tier
+    one of _SKILL_TIERS, skill ONE exact mcp-skill name (no wildcard), the
+    caps within 0..20 MiB and 0..128, no (tier, skill) twice, and the A9
+    worst case with the entry's caps and the process-wide streams within
+    _OVERRIDE_RESPONSE_BOUND -- and within mcp-proxy's `frame` when one is
+    known (F6, _reply_bound). Every refusal names the key, never the value.
+    """
+    bound, above = _reply_bound(_OVERRIDE_RESPONSE_BOUND, frame)
+    if not isinstance(value, list):
+        raise ConfigError("skill_out_overrides: must be a list of objects")
+    if len(value) > _OVERRIDE_MAX:
+        raise ConfigError(f"skill_out_overrides: more than {_OVERRIDE_MAX} entries")
+    out: List[SkillOutOverride] = []
+    seen: Dict[Tuple[str, str], int] = {}
+    for i, item in enumerate(value):
+        where = f"skill_out_overrides[{i}]"
+        entry = _cfg_keys(item, where, _OVERRIDE_KEYS, _OVERRIDE_KEYS)
+        tier = entry["tier"]
+        if not isinstance(tier, str) or tier not in _SKILL_TIERS:
+            raise ConfigError(f"{where}.tier: must be one of {', '.join(_SKILL_TIERS)}")
+        skill = entry["skill"]
+        if not isinstance(skill, str) or not _SKILL_NAME_RE.match(skill):
+            raise ConfigError(f"{where}.skill: must be one exact skill name matching "
+                              f"{_SKILL_NAME_RULE} (no wildcard)")
+        out_bytes = _cfg_int(entry["max_out_bytes"], f"{where}.max_out_bytes",
+                             0, _OVERRIDE_OUT_BYTES_MAX)
+        out_files = _cfg_int(entry["max_out_files"], f"{where}.max_out_files",
+                             0, _OVERRIDE_OUT_FILES_MAX)
+        other = seen.get((tier, skill))
+        if other is not None:
+            raise ConfigError(f"{where}: duplicate (tier, skill) pair, also "
+                              f"skill_out_overrides[{other}]")
+        seen[(tier, skill)] = i
+        if _worst_reply(limits.stdout_bytes, limits.stderr_bytes,
+                        out_bytes, out_files) > bound:
+            raise ConfigError(f"{where}: max_out_bytes and max_out_files with "
+                              "limits.stdout_bytes and limits.stderr_bytes allow a "
+                              f"worst-case response {above}")
+        out.append(SkillOutOverride(tier=tier, skill=skill, max_out_bytes=out_bytes,
+                                    max_out_files=out_files))
+    return tuple(out)
+
+
+def _out_limits(cfg: SandboxConfig, req: RunRequest) -> Limits:
+    """The Limits collect_out uses for *req*: the process-wide limits with
+    max_out_bytes / max_out_files replaced when req.skill names a configured
+    skill_out_overrides entry, cfg.limits unchanged otherwise."""
+    if req.skill is not None:
+        for entry in cfg.skill_out:
+            if (entry.tier, entry.skill) == req.skill:
+                return cfg.limits._replace(max_out_bytes=entry.max_out_bytes,
+                                           max_out_files=entry.max_out_files)
+    return cfg.limits
+
+
+def _cfg_limits(value: Any, frame: Optional[int] = None) -> Limits:
     limits = _cfg_keys(value, "limits", _LIMIT_KEYS, _LIMIT_KEYS)
     ints: Dict[str, int] = {}
     for key, lo, hi in _LIMIT_RANGES:
@@ -907,14 +1061,16 @@ def _cfg_limits(value: Any) -> Limits:
     # base64). max_out_bytes counts source bytes. An out/ file's path is at
     # most _OUT_PATH_MAX_BYTES (collect_out skips a longer one), carried at
     # 13 x, plus its keys in both copies; the envelope (the other members,
-    # the JSON-RPC frame) is 8 KiB per copy.
-    worst = (_REPLY_BYTE_WORST * (ints["stdout_bytes"] + ints["stderr_bytes"])
-             + _OUT_BYTE_WORST * ints["max_out_bytes"]
-             + ints["max_out_files"] * (_REPLY_BYTE_WORST * _OUT_PATH_MAX_BYTES + 256)
-             + 2 * 8192)
-    if worst > _RESPONSE_BOUND:
+    # the JSON-RPC frame) is 8 KiB per copy. A skill_out_overrides entry is
+    # priced by the same formula against _OVERRIDE_RESPONSE_BOUND
+    # (_cfg_skill_out). Behind mcp-proxy both bounds are also capped by its
+    # frame limit (F6, `frame`, _reply_bound).
+    bound, above = _reply_bound(_RESPONSE_BOUND, frame)
+    worst = _worst_reply(ints["stdout_bytes"], ints["stderr_bytes"],
+                         ints["max_out_bytes"], ints["max_out_files"])
+    if worst > bound:
         raise ConfigError("limits: stdout_bytes, stderr_bytes, max_out_bytes and max_out_files "
-                          f"allow a worst-case response above {_RESPONSE_BOUND} bytes")
+                          f"allow a worst-case response {above}")
     return Limits(
         timeout_ms=timeout_ms,
         max_timeout_ms=ints["max_timeout_ms"],
@@ -1110,11 +1266,15 @@ def load_config(path: str) -> SandboxConfig:
 
     Every refusal is a ConfigError naming the KEY, never its value (P8):
     unknown and missing keys at every level, every integer range-checked
-    without coercion, the worst-case response bound (A9) and the KD-17 run
-    bound. The file itself must pass _check_owned_file; so must sbx (which
+    without coercion, the worst-case response bound (A9), each
+    skill_out_overrides entry against its own ceilings and reply bound, and
+    the KD-17 run bound; behind mcp-proxy both reply bounds are capped by the
+    frame limit in MCP_PROXY_FRAME_LIMIT, refused first when malformed (F6).
+    The file itself must pass _check_owned_file; so must sbx (which
     may also be root's). Filesystem facts about the interpreters and the
     work root are startup's (plans, the work-root lock), not this function's.
     """
+    frame = _proxy_frame_limit()
     text = _read_config_text(path)
     try:
         obj = _strict_loads(text)
@@ -1150,14 +1310,17 @@ def load_config(path: str) -> SandboxConfig:
     if type(log_content) is not bool:
         raise ConfigError("log_content: must be true or false")
 
+    limits = _cfg_limits(cfg["limits"], frame)
     return SandboxConfig(
         sbx=sbx,
         work_root=work_root,
         interpreters=interpreters,
-        limits=_cfg_limits(cfg["limits"]),
+        limits=limits,
         seccomp=seccomp,
         log_content=log_content,
         network=_cfg_network(cfg["network"]) if "network" in cfg else None,
+        skill_out=(_cfg_skill_out(cfg["skill_out_overrides"], limits, frame)
+                   if "skill_out_overrides" in cfg else ()),
     )
 
 
@@ -2438,7 +2601,8 @@ class RunRefusal(Exception):
 
 
 # The run_script members, exactly (HANDLERS reads the same set).
-_RUN_PARAMS = frozenset({"files", "entry", "interpreter", "args", "stdin", "timeoutMs"})
+_RUN_PARAMS = frozenset({"files", "entry", "interpreter", "args", "stdin", "timeoutMs",
+                         "skill"})
 _FILE_MEMBERS = frozenset({"path", "content", "encoding", "executable"})
 _FILE_REQUIRED = frozenset({"path", "content"})
 _FILE_ENCODINGS = ("utf8", "base64")
@@ -2629,6 +2793,20 @@ def _validate_timeout(value: Any, limits: Limits) -> int:
     return min(value, limits.max_timeout_ms)
 
 
+def _validate_skill(value: Any) -> Tuple[str, str]:
+    """run_script's `skill`, "<tier>/<skill-name>" as mcp-skill sends it ->
+    (tier, name). Malformed is refused, never defaulted; a well-formed skill
+    with no skill_out_overrides entry simply runs under the process-wide caps."""
+    rule = (f"skill: must be \"<tier>/<skill-name>\" (tier one of "
+            f"{', '.join(_SKILL_TIERS)}, name matching {_SKILL_NAME_RULE})")
+    if not isinstance(value, str):
+        raise _invalid(rule)
+    parts = value.split("/")
+    if len(parts) != 2 or parts[0] not in _SKILL_TIERS or not _SKILL_NAME_RE.match(parts[1]):
+        raise _invalid(rule)
+    return parts[0], parts[1]
+
+
 def validate_run_params(params: dict, cfg: SandboxConfig, healthy: FrozenSet[str]) -> RunRequest:
     """run_script's params -> a RunRequest, or a RunRefusal.
 
@@ -2636,7 +2814,7 @@ def validate_run_params(params: dict, cfg: SandboxConfig, healthy: FrozenSet[str
     _unknown_params_refusal sentence). `healthy` holds the interpreter names
     whose plan state is ready: a configured interpreter outside it is
     sandbox_unavailable; every other refusal is invalid_params. Defaults:
-    args (), stdin None, timeoutMs limits.timeout_ms.
+    args (), stdin None, timeoutMs limits.timeout_ms, skill None.
     """
     if not isinstance(params, dict):
         raise _invalid("params: must be an object")
@@ -2671,8 +2849,9 @@ def validate_run_params(params: dict, cfg: SandboxConfig, healthy: FrozenSet[str
     stdin = _validate_stdin(params["stdin"], limits) if "stdin" in params else None
     timeout_ms = (_validate_timeout(params["timeoutMs"], limits) if "timeoutMs" in params
                   else limits.timeout_ms)
+    skill = _validate_skill(params["skill"]) if "skill" in params else None
     return RunRequest(files=files, entry=entry, interpreter=interpreter, args=args,
-                      stdin=stdin, timeout_ms=timeout_ms)
+                      stdin=stdin, timeout_ms=timeout_ms, skill=skill)
 
 
 # ---------------------------------------------------------------------------
@@ -4408,7 +4587,8 @@ def _spawn_and_read(cfg: SandboxConfig, req: RunRequest, plan: InterpreterPlan, 
         duration = event.get("durationMs") if event is not None else None
         if not _is_int(duration) or duration < 0:
             duration = max(0, int((end_t - spawn_t) * 1000))
-        out_files, out_truncated = collect_out(wd_fd, limits)
+        # R-0069 task-074: the run's skill may raise its own out/ caps.
+        out_files, out_truncated = collect_out(wd_fd, _out_limits(cfg, req))
         result = {
             "exitCode": exit_code,
             "signal": sig_name,
@@ -5261,6 +5441,10 @@ def capabilities() -> dict:
                     else {"enabled": True, "allow": list(cfg.network.allow),
                           "ports": list(cfg.network.ports),
                           "internal": list(cfg.network.internal)}),
+        "skillOutOverrides": [{"skill": "%s/%s" % (entry.tier, entry.skill),
+                               "maxOutBytes": entry.max_out_bytes,
+                               "maxOutFiles": entry.max_out_files}
+                              for entry in cfg.skill_out],
         "degraded": state.degraded,
     }
 
@@ -5291,7 +5475,11 @@ SANDBOX_CALL_TOOL = {
         "message is the exception type only).\n\n"
         "Functions:\n"
         "  run_script    params: files [{path, content, executable?}], entry, "
-        "interpreter, args?, stdin?, timeoutMs?\n"
+        "interpreter, args?, stdin?, timeoutMs?, skill?\n"
+        "    skill is \"<tier>/<skill-name>\", set by the skill server "
+        "(mcp-skill), not by hand: it selects that skill's operator-"
+        "configured out/ caps (capabilities.skillOutOverrides); absent or "
+        "unconfigured, the process-wide caps apply.\n"
         "  capabilities  no params -- the configured interpreters and their "
         "state, the limits, the backend, the concurrency, the quarantine and "
         "the network allowlist.\n"

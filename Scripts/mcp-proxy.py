@@ -428,6 +428,13 @@ _RELIST_TIMEOUT_S = 10.0
 _RELIST_MIN_INTERVAL_S = 1.0
 # The bearer token's environment variable; popped in main() before any spawn (FR-11).
 _TOKEN_ENV = "MCP_PROXY_TOKEN"
+# Security fix round (ts 20261202-121500, F6): every child is spawned with its
+# slot's effective frame limit (frame_limit, else _MAX_FRAME) in decimal bytes
+# under this name, so a child that sizes its replies (mcp-sandbox) can refuse a
+# config whose worst-case reply line would be over the frame and kill it with
+# "oversize frame". One environment key, set by the proxy; no payload is
+# composed (ADR 0027). A config env naming it is refused like _TOKEN_ENV.
+_FRAME_ENV = "MCP_PROXY_FRAME_LIMIT"
 # Allowed child names (config "name"): lowercase, digits, '_' and '-', 1-32 chars.
 _CHILD_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 
@@ -639,6 +646,8 @@ def _cfg_child(entry: Any, index: int, root: str, scripts: Optional[str] = None)
         raise ConfigError(f"{where}: env must be an object of string values")
     if _TOKEN_ENV in env:
         raise ConfigError(f"{where}: env must not set {_TOKEN_ENV}")
+    if _FRAME_ENV in env:
+        raise ConfigError(f"{where}: env must not set {_FRAME_ENV} (the proxy sets it)")
     call_timeout = _cfg_timeout(entry.get("call_timeout"), _DEFAULT_CALL_TIMEOUT_S, f"{where}: call_timeout")
     startup_timeout = _cfg_timeout(entry.get("startup_timeout"), _DEFAULT_STARTUP_TIMEOUT_S,
                                    f"{where}: startup_timeout")
@@ -707,15 +716,19 @@ def build_child_argv(wrapper: List[str], command: str, args: List[str]) -> Tuple
     return tuple(list(wrapper) + [command] + list(args))
 
 
-def build_child_env(extra: Dict[str, str]) -> Dict[str, str]:
-    """The child's environment: the proxy's own, minus _TOKEN_ENV, updated with *extra*.
+def build_child_env(extra: Dict[str, str], frame_limit: int = _MAX_FRAME) -> Dict[str, str]:
+    """The child's environment: the proxy's own, minus _TOKEN_ENV, updated with
+    *extra*, and _FRAME_ENV set to *frame_limit* in decimal (F6).
 
     main() already popped _TOKEN_ENV before any spawn (FR-11); the pop here is
-    defensive, and load_config refuses an *extra* that names it.
+    defensive, and load_config refuses an *extra* that names it or _FRAME_ENV.
+    _FRAME_ENV is set last, so an inherited value (a proxy behind a proxy)
+    never reaches the child.
     """
     env = dict(os.environ)
     env.pop(_TOKEN_ENV, None)
     env.update(extra)
+    env[_FRAME_ENV] = str(int(frame_limit))
     return env
 
 
@@ -990,7 +1003,7 @@ class ChildClient:
             stdout=asyncio.subprocess.PIPE,
             stderr=None,
             cwd=self.slot.root,
-            env=build_child_env(self.slot.spec.env),
+            env=build_child_env(self.slot.spec.env, self.slot.max_frame),
             limit=self.slot.max_frame,
             start_new_session=True,
         )

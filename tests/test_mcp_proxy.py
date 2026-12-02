@@ -38,13 +38,14 @@ The case count is TYPED in run.py's SUITES table: this is a fixed case table,
 so a count that moves is the alarm.  The total below is the expected value; the
 run is authoritative.
 
-Total: 128 cases (A 13, B 7, C 6, D 4, E 4, F 5, G 8, H 1, I 6, J 54, K 5,
+Total: 130 cases (A 14, B 8, C 6, D 4, E 4, F 5, G 8, H 1, I 6, J 54, K 5,
 L 4, M 11; the round-1/2/3 reviews added A13, G6, G7, J34-J42 and L4; R-0069
 added J43, R-0076 J44, R-0075 J45; R-0067/R-0068 added G8 and J46; R-0072
 added K5 and J47; R-0089 added J48, R-0090 J49; the relist work added group M,
 M1-M11; the security round 1 -> 2 added J50; the lingering close after an
-authenticated pre-body refusal added J51-J54).  Group M runs before group L,
-the hygiene snapshot.
+authenticated pre-body refusal added J51-J54; the security fix round (ts
+20261202-121500) added A14 and B8, MCP_PROXY_FRAME_LIMIT).  Group M runs
+before group L, the hygiene snapshot.
 
 Usage:
   python3 tests/test_mcp_proxy.py
@@ -54,7 +55,9 @@ Exit code 0 iff every non-informational case passes.
 
 Groups:
   A  config    -- load_config / build_child_argv / build_child_env, in-process
-  B  startup   -- listing, duplicate tools, crash on init, pagination, token
+                  (A14: MCP_PROXY_FRAME_LIMIT in the child env)
+  B  startup   -- listing, duplicate tools, crash on init, pagination, token,
+                  the child's MCP_PROXY_FRAME_LIMIT (B8)
   C  routing   -- concurrent calls, id types, unknown tool / method, relay
   D  cancel    -- forwarded with the child's own id, late cancel, noise
   E  progress  -- token mapping both ways, after-result drop, strip
@@ -536,7 +539,7 @@ class ProxyProc:
 
 
 # ---------------------------------------------------------------------------
-# A. config, in-process  (13 cases)
+# A. config, in-process  (14 cases)
 # ---------------------------------------------------------------------------
 
 GA_CASES = (
@@ -553,6 +556,7 @@ GA_CASES = (
     "bad or conflicting root refused",    # A11
     "call_timeout out of range refused",  # A12
     "deep nesting refused, not echoed",   # A13
+    "child env carries the frame limit",  # A14
 )
 
 
@@ -794,9 +798,44 @@ def group_a(suite, fixture_root):
     suite.record(GA, GA_CASES[12], problems,
                  detail=["config      : one key holding %d nested arrays" % DEEP_NESTING])
 
+    # A14 -- security fix round (ts 20261202-121500, F6): build_child_env sets
+    # MCP_PROXY_FRAME_LIMIT to the slot's frame limit in decimal, over an
+    # inherited value, defaulting to _MAX_FRAME; a config env naming it is
+    # refused like the token.
+    problems = []
+    frame_env = getattr(mod, "_FRAME_ENV", "MCP_PROXY_FRAME_LIMIT")
+    if frame_env != "MCP_PROXY_FRAME_LIMIT":
+        problems.append("_FRAME_ENV %r != 'MCP_PROXY_FRAME_LIMIT'" % frame_env)
+    saved = os.environ.get(frame_env)
+    try:
+        os.environ[frame_env] = "1"
+        lo = mod._FRAME_RANGE[0]
+        try:
+            env = mod.build_child_env({"TF_PROXY_ADDED": "1"}, lo)
+        except TypeError as exc:
+            problems.append("build_child_env takes no frame limit: %s" % exc)
+        else:
+            if env.get(frame_env) != str(lo):
+                problems.append("frame limit %d: child env %s=%r"
+                                % (lo, frame_env, env.get(frame_env)))
+        env = mod.build_child_env({"TF_PROXY_ADDED": "1"})
+        if env.get(frame_env) != str(mod._MAX_FRAME):
+            problems.append("default: child env %s=%r, want %d"
+                            % (frame_env, env.get(frame_env), mod._MAX_FRAME))
+    finally:
+        if saved is None:
+            os.environ.pop(frame_env, None)
+        else:
+            os.environ[frame_env] = saved
+    problems += refused(
+        mod, load_inline([stub_child("alpha", env={frame_env: "1048576"})]),
+        ["child 'alpha'", "env", frame_env], "config env naming the frame limit")
+    suite.record(GA, GA_CASES[13], problems,
+                 detail=["frame var   : %s" % frame_env])
+
 
 # ---------------------------------------------------------------------------
-# B. startup  (7 cases)
+# B. startup  (8 cases)
 # ---------------------------------------------------------------------------
 
 START_FAIL_TIMEOUT_S = 10.0  # a refused start must exit within this (B2, B3, B5)
@@ -1070,6 +1109,46 @@ def group_b(suite, fixture_root):
               lambda sb: [stub_child("alpha", "--state-dir", sb)], b7,
               extra_env={"MCP_PROXY_TOKEN": "tf-secret"},
               detail=["proxy env   : MCP_PROXY_TOKEN=tf-secret"])
+
+    # B8 -- security fix round (ts 20261202-121500, F6): a child sees
+    # MCP_PROXY_FRAME_LIMIT equal to its configured frame_limit, and to
+    # _MAX_FRAME when the config sets none; an inherited value never wins.
+    frame_env = "MCP_PROXY_FRAME_LIMIT"
+    default_frame = mod._MAX_FRAME if mod is not None else 64 * 1024 * 1024
+    problems = []
+    lines = []
+    for label, top, want in (("b8-set", {"frame_limit": 3 * 1024 * 1024},
+                              str(3 * 1024 * 1024)),
+                             ("b8-default", {}, str(default_frame))):
+        sandbox = new_sandbox(fixture_root, label)
+        children = [stub_child("alpha", "--state-dir", sandbox)]
+        cfgpath = write_config(sandbox, children, **top)
+        proxy = None
+        try:
+            proxy = ProxyProc(sandbox, cfgpath, extra_env={frame_env: "1"},
+                              label=label)
+            got = started(proxy)
+            if not got:
+                proxy.call(81, STUB_DEFAULT_TOOL, "tf_env", {"name": frame_env})
+                reply = proxy.wait_id(81)
+                try:
+                    value = json.loads(tool_text(reply)).get("value")
+                except (ValueError, AttributeError):
+                    got = ["%s: unreadable reply %r" % (label, reply)]
+                else:
+                    lines.append("%-11s : %s=%r" % (label, frame_env, value))
+                    if value != want:
+                        got = ["%s: child sees %s=%r, want %r"
+                               % (label, frame_env, value, want)]
+            problems += got
+        except Exception as exc:  # noqa: BLE001 -- any raise is the case's finding
+            problems.append("%s: case raised %s: %s" % (label, type(exc).__name__, exc))
+        finally:
+            if proxy is not None:
+                proxy.close()
+            problems += reap_stubs(sandbox, children)
+    suite.record(GB, "child sees its frame limit", problems,
+                 detail=["proxy env   : %s=1 (must not win)" % frame_env] + lines)
 
 
 # ---------------------------------------------------------------------------

@@ -50,7 +50,8 @@ import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import (Any, Dict, FrozenSet, List, NamedTuple, Optional, Tuple,
+                    Union)
 from urllib.parse import quote, urlsplit
 
 log = logging.getLogger("mcp-skill")
@@ -265,6 +266,9 @@ class SkillConfig(NamedTuple):
     runner_token_file: Optional[str]
     runner_timeout_s: float
     runner_max_body: int
+    # --image-skill: the (tier, skill) pairs whose runs also emit .png/.jpg/
+    # .jpeg out files as image resources (R-0069 task-073); empty by default.
+    image_skills: FrozenSet[Tuple[str, str]] = frozenset()
 
 
 class IndexEntry(NamedTuple):
@@ -1316,6 +1320,13 @@ _RUNNER_FRAMING_ALLOWANCE = 65536
 # The largest answer read: an application/json body, or a whole SSE stream
 # (M2: no more than the runner can legitimately send).
 _RUNNER_MAX_RESPONSE = _RUNNER_RESPONSE_BOUND + _RUNNER_FRAMING_ALLOWANCE
+# The runner's bound for a run under a per-skill out-cap override: a hand
+# copy of mcp-sandbox's _OVERRIDE_RESPONSE_BOUND (64 MiB, R-0069 task-074),
+# pinned equal by the mcp_skill suite (P12). Read ONLY for a run_script of
+# a (tier, skill) on --image-skill; every other answer keeps the cap above.
+_RUNNER_OVERRIDE_RESPONSE_BOUND = 67108864
+_RUNNER_OVERRIDE_MAX_RESPONSE = (_RUNNER_OVERRIDE_RESPONSE_BOUND
+                                 + _RUNNER_FRAMING_ALLOWANCE)
 _RUNNER_TOOL = "sandbox_call"
 _SESSION_ID_RE = re.compile(r"[\x21-\x7e]{16,256}\Z")
 
@@ -1442,9 +1453,28 @@ def _check_runner_url(url: str) -> Tuple[str, int, str]:
 
 
 class RunnerRequest(NamedTuple):
-    """One serialized tools/call: its JSON-RPC id and the exact bytes sent."""
+    """One serialized tools/call: its JSON-RPC id, the exact bytes sent and
+    the largest answer read for it (_runner_answer_cap)."""
     rid: int
     body: bytes
+    max_response: int = _RUNNER_MAX_RESPONSE
+
+
+def _runner_answer_cap(arguments: Any) -> int:
+    """The answer cap of the sandbox_call `arguments`: the override cap only
+    for a run_script whose `skill` ("<tier>/<name>", built by fn_run from
+    the resolved skill) is on --image-skill; _RUNNER_MAX_RESPONSE otherwise."""
+    if not isinstance(arguments, dict) \
+            or arguments.get("function") != "run_script":
+        return _RUNNER_MAX_RESPONSE
+    params = arguments.get("params")
+    ident = params.get("skill") if isinstance(params, dict) else None
+    if not isinstance(ident, str) or ident.count("/") != 1:
+        return _RUNNER_MAX_RESPONSE
+    tier, name = ident.split("/")
+    if _images_allowed(tier, name):
+        return _RUNNER_OVERRIDE_MAX_RESPONSE
+    return _RUNNER_MAX_RESPONSE
 
 
 class RunnerClient:
@@ -1453,7 +1483,8 @@ class RunnerClient:
     New connection per request; the session id is held under a lock and
     renewed once, with a fresh initialize, only on HTTP 404. Every response
     body -- application/json, or each SSE `data:` payload -- is parsed with
-    _strict_loads under a _RUNNER_MAX_RESPONSE cap. A redirect is refused.
+    _strict_loads under a _RUNNER_MAX_RESPONSE cap (an --image-skill run's
+    answer under _RUNNER_OVERRIDE_MAX_RESPONSE). A redirect is refused.
     """
 
     def __init__(self, url: str, token_file: str, timeout_s: float):
@@ -1479,11 +1510,13 @@ class RunnerClient:
 
     def prepare(self, arguments: dict) -> RunnerRequest:
         """The tools/call of `sandbox_call` with `arguments`, serialized once
-        by _runner_body: fn_run checks its size, call() sends these bytes."""
+        by _runner_body: fn_run checks its size, call() sends these bytes
+        and reads the answer under _runner_answer_cap(arguments)."""
         rid = self._new_id()
         return RunnerRequest(rid, _runner_body({
             "jsonrpc": "2.0", "id": rid, "method": "tools/call",
-            "params": {"name": _RUNNER_TOOL, "arguments": arguments}}))
+            "params": {"name": _RUNNER_TOOL, "arguments": arguments}}),
+            _runner_answer_cap(arguments))
 
     def _headers(self, token: str, sid: Optional[str]) -> Dict[str, str]:
         """The SDK's header order (P17): content-type, accept, authorization,
@@ -1508,7 +1541,8 @@ class RunnerClient:
             except OSError:
                 pass
 
-    def _read_json(self, resp: Any, sock: Any, deadline: float) -> Any:
+    def _read_json(self, resp: Any, sock: Any, deadline: float,
+                   cap: int) -> Any:
         length = resp.getheader("content-length")
         if length is not None:
             try:
@@ -1516,22 +1550,22 @@ class RunnerClient:
             except ValueError:
                 raise RunnerError("sandbox_unavailable",
                                   "runner answered a bad Content-Length") from None
-            if declared > _RUNNER_MAX_RESPONSE:
+            if declared > cap:
                 raise RunnerError("sandbox_unavailable", (
                     f"runner answer of {declared} bytes exceeds the "
-                    f"{_RUNNER_MAX_RESPONSE}-byte cap"))
+                    f"{cap}-byte cap"))
         chunks = []
         total = 0
-        while total <= _RUNNER_MAX_RESPONSE:
+        while total <= cap:
             self._arm(sock, deadline)
-            chunk = resp.read(min(65536, _RUNNER_MAX_RESPONSE + 1 - total))
+            chunk = resp.read(min(65536, cap + 1 - total))
             if not chunk:
                 break
             chunks.append(chunk)
             total += len(chunk)
-        if total > _RUNNER_MAX_RESPONSE:
+        if total > cap:
             raise RunnerError("sandbox_unavailable", (
-                f"runner answer exceeds the {_RUNNER_MAX_RESPONSE}-byte cap"))
+                f"runner answer exceeds the {cap}-byte cap"))
         return _strict_loads(b"".join(chunks))
 
     @staticmethod
@@ -1539,7 +1573,8 @@ class RunnerClient:
         return (isinstance(msg, dict) and "method" not in msg
                 and type(msg.get("id")) is int and msg["id"] == rid)
 
-    def _read_sse(self, resp: Any, sock: Any, rid: int, deadline: float) -> Any:
+    def _read_sse(self, resp: Any, sock: Any, rid: int, deadline: float,
+                  cap: int) -> Any:
         """The event answering `rid`, read line by line with a bounded
         readline; a `:` comment is a keepalive (the next read is re-armed),
         a notification or another id is skipped."""
@@ -1547,13 +1582,13 @@ class RunnerClient:
         data: List[str] = []
         while True:
             self._arm(sock, deadline)
-            line = resp.readline(_RUNNER_MAX_RESPONSE + 1 - total)
+            line = resp.readline(cap + 1 - total)
             if not line:
                 break
             total += len(line)
-            if total > _RUNNER_MAX_RESPONSE:
+            if total > cap:
                 raise RunnerError("sandbox_unavailable", (
-                    f"runner stream exceeds the {_RUNNER_MAX_RESPONSE}-byte cap"))
+                    f"runner stream exceeds the {cap}-byte cap"))
             text = line.decode("utf-8").rstrip("\r\n")
             if text == "":
                 if data:
@@ -1575,12 +1610,13 @@ class RunnerClient:
                           "runner stream ended without the answer")
 
     def _post(self, obj: Union[dict, bytes], sid: Optional[str], token: str,
-              deadline: float, rid: Optional[int],
-              what: str) -> Tuple[Any, Optional[str]]:
+              deadline: float, rid: Optional[int], what: str,
+              cap: int = _RUNNER_MAX_RESPONSE) -> Tuple[Any, Optional[str]]:
         """POST one JSON-RPC message; (response or None, mcp-session-id).
 
         `obj` is a message (serialized by _runner_body) or bytes already
-        serialized by it. `rid` None: a notification, answered 202. Raises
+        serialized by it; `cap` the largest answer read (initialize keeps
+        _RUNNER_MAX_RESPONSE). `rid` None: a notification, answered 202. Raises
         _SessionGone on a 404 to a session, RunnerError on anything else.
         """
         body = obj if isinstance(obj, bytes) else _runner_body(obj)
@@ -1615,9 +1651,9 @@ class RunnerClient:
             ctype = (resp.getheader("content-type") or "").split(";", 1)[0]
             ctype = ctype.strip().lower()
             if ctype == "application/json":
-                msg = self._read_json(resp, sock, deadline)
+                msg = self._read_json(resp, sock, deadline, cap)
             elif ctype == "text/event-stream":
-                msg = self._read_sse(resp, sock, rid, deadline)
+                msg = self._read_sse(resp, sock, rid, deadline, cap)
             else:
                 raise RunnerError("sandbox_unavailable",
                                   "runner answered an unexpected content type")
@@ -1668,7 +1704,7 @@ class RunnerClient:
     def _exchange(self, request: RunnerRequest, sid: str, token: str,
                   deadline: float) -> dict:
         msg, _sid = self._post(request.body, sid, token, deadline, request.rid,
-                               "tools/call")
+                               "tools/call", request.max_response)
         if "error" in msg:
             err = msg["error"]
             code = err.get("code") if isinstance(err, dict) else None
@@ -1757,9 +1793,10 @@ _RUNNER_MESSAGE_MAX = 512
 # is named by a server line of its own after the section.
 _RUN_ANSWER_MAX_CHARS = 100000
 _RUN_SECTION_MAX_CHARS = 40000
-# Out files rendered at most (the runner's own max_out_files ceiling, 64);
-# the rest are counted on one closing line.
-_RUN_OUT_FILES_SHOWN = 64
+# Out files rendered at most (the runner's per-skill override ceiling of
+# max_out_files, 128, R-0069 task-074); the rest are counted on one closing
+# line.
+_RUN_OUT_FILES_SHOWN = 128
 # The room reserved per section for its cut line (_run_cut_line is shorter).
 _RUN_CUT_LINE_MAX = 96
 
@@ -2071,14 +2108,36 @@ _DOC_TYPES = {".pdf": ("application/pdf", "blob"),
               ".docx": ("application/vnd.openxmlformats-officedocument"
                         ".wordprocessingml.document", "blob")}
 _DOC_URI_SCHEME = "skill-out://"
+# Images (R-0069 task-073): consulted ONLY for a run whose (tier, skill) is
+# on --image-skill; every other run keeps exactly _DOC_TYPES. .json is in
+# neither map and is never emitted. The bytes re-encoded, no bound of its
+# own beyond the runner's; unlike .pdf the leading bytes ARE inspected
+# (security fix round, ts 20261202-121500, F2): an image whose decoded bytes
+# do not start with its extension's signature (_IMAGE_MAGIC) is not emitted
+# and the text part says so. Only that leading signature is checked: a text
+# file (SVG, HTML) renamed to .png/.jpg/.jpeg is not emitted as an image,
+# but the bytes after the signature are not inspected.
+_IMAGE_TYPES = {".png": ("image/png", "blob"),
+                ".jpg": ("image/jpeg", "blob"),
+                ".jpeg": ("image/jpeg", "blob")}
+_IMAGE_MAGIC = {".png": b"\x89PNG\r\n\x1a\n",
+                ".jpg": b"\xff\xd8\xff",
+                ".jpeg": b"\xff\xd8\xff"}
 
 
-def _doc_ext(path: str) -> str:
+def _images_allowed(tier: Any, skill: Any) -> bool:
+    """True when the run of (tier, skill) is on the --image-skill list."""
+    return (tier, skill) in _CONFIG.image_skills
+
+
+def _doc_ext(path: str, images: bool = False) -> str:
     """The lower-cased extension of the last path segment when it is an
-    allowlisted document type, else ''."""
+    allowlisted document type (or, when `images`, an image type), else ''."""
     leaf = path.rsplit("/", 1)[-1]
     ext = ("." + leaf.rsplit(".", 1)[1].lower()) if "." in leaf else ""
-    return ext if ext in _DOC_TYPES else ""
+    if ext in _DOC_TYPES or (images and ext in _IMAGE_TYPES):
+        return ext
+    return ""
 
 
 def _doc_uri(skill: str, path: str) -> Optional[str]:
@@ -2099,13 +2158,15 @@ def _doc_uri(skill: str, path: str) -> Optional[str]:
         return None
 
 
-def _doc_block(skill: str, item: dict) -> Tuple[Optional[dict], Optional[str]]:
+def _doc_block(skill: str, item: dict,
+               images: bool = False) -> Tuple[Optional[dict], Optional[str]]:
     """(resource content block, None) for one allowlisted out file, or
     (None, reason) when it must not be emitted; the caller names the reason
-    in the text part."""
+    in the text part. `images` is _images_allowed of the run."""
     path, encoding, content = (item.get("path"), item.get("encoding"),
                                item.get("content"))
-    mime, kind = _DOC_TYPES[_doc_ext(path)]
+    ext = _doc_ext(path, images)
+    mime, kind = _DOC_TYPES[ext] if ext in _DOC_TYPES else _IMAGE_TYPES[ext]
     uri = _doc_uri(skill, path)
     if uri is None:
         return None, "unsafe path"
@@ -2120,6 +2181,10 @@ def _doc_block(skill: str, item: dict) -> Tuple[Optional[dict], Optional[str]]:
             return None, "unknown encoding"
     except (ValueError, UnicodeEncodeError):
         return None, "content cannot be decoded"
+    magic = _IMAGE_MAGIC.get(ext) if ext not in _DOC_TYPES else None
+    if magic is not None and not data.startswith(magic):
+        # A fixed reason: never a byte of the content.
+        return None, f"content does not start with the {ext} signature"
     if kind == "blob":
         resource = {"uri": uri, "mimeType": mime,
                     "blob": base64.b64encode(data).decode("ascii")}
@@ -2167,7 +2232,9 @@ def _sanitize_run_result(res: dict, meta: Optional[dict] = None) -> dict:
     flipped to base64 by cost) is shown as text like a utf8 one; any other
     base64 out file is listed as metadata only; an out file with an allowlisted extension (.pdf, .typ, .md, .docx) is also
     returned under `__resources__` as an EmbeddedResource block that
-    McpServer._handle_tool_call appends after the text block.
+    McpServer._handle_tool_call appends after the text block; when the
+    run's (tier, skill) is on --image-skill, so is a .png (image/png) or a
+    .jpg/.jpeg (image/jpeg) blob. .json is never emitted.
     `meta` (skill, tier, file) is accepted for the callers; no line of the
     text block names the tier (fn_run reports it in the result's `_meta`).
     """
@@ -2206,6 +2273,7 @@ def _sanitize_run_result(res: dict, meta: Optional[dict] = None) -> dict:
         items.append(("[stderr]", stderr, "stderr"))
     shown = out_files[:_RUN_OUT_FILES_SHOWN]
     skill = str((meta or {}).get("skill", ""))
+    images = _images_allowed((meta or {}).get("tier"), skill)
     docs: List[Tuple[str, dict]] = []     # (raw path, resource block)
     notes: List[str] = []
     for item in shown:
@@ -2213,8 +2281,8 @@ def _sanitize_run_result(res: dict, meta: Optional[dict] = None) -> dict:
         raw_path = item.get("path")
         path = (_web_clean(raw_path, "").replace("\n", " ")
                 if isinstance(raw_path, str) else "?")
-        if isinstance(raw_path, str) and _doc_ext(raw_path):
-            block, reason = _doc_block(skill, item)
+        if isinstance(raw_path, str) and _doc_ext(raw_path, images):
+            block, reason = _doc_block(skill, item, images)
             if block is not None:
                 docs.append((raw_path, block))
             else:
@@ -2339,8 +2407,11 @@ def _run_resolved(params: dict, skill: Skill) -> dict:
                 f"{_INPUTS_MAX_BYTES} bytes in total"))
         files = files + [dict({"path": n}, **_encode_file(data))
                          for n, data in staged]
+    # `skill` ("<tier>/<name>", R-0069 task-074): the runner keys its
+    # per-skill out-cap override by it.
     run_params: Dict[str, Any] = {"files": files, "entry": script,
-                                  "interpreter": interpreter}
+                                  "interpreter": interpreter,
+                                  "skill": f"{skill.tier}/{name}"}
     for key in ("args", "stdin", "timeoutMs"):
         if key in params:
             run_params[key] = params[key]
@@ -2865,6 +2936,27 @@ def _seconds_in(lo: float, hi: float):
     return parse
 
 
+def _parse_image_skills(entries: List[str]) -> FrozenSet[Tuple[str, str]]:
+    """--image-skill values -> {(tier, skill)}. Each is exactly TIER:SKILL,
+    TIER one of TIERS, SKILL a skill name (_COMPONENT_RE), so no wildcard
+    can be spelled; a repeated entry is refused, not deduplicated. The
+    refusal names the entry's position and the rule, never its text."""
+    pairs = set()
+    for pos, entry in enumerate(entries, 1):
+        tier, sep, skill = entry.partition(":")
+        if not sep:
+            raise ValueError(f"entry {pos} is not TIER:SKILL")
+        if tier not in TIERS:
+            raise ValueError(f"entry {pos}: tier must be one of "
+                             + ", ".join(TIERS))
+        if not _COMPONENT_RE.match(skill):
+            raise ValueError(f"entry {pos}: not a valid skill name")
+        if (tier, skill) in pairs:
+            raise ValueError(f"entry {pos} repeats an earlier entry")
+        pairs.add((tier, skill))
+    return frozenset(pairs)
+
+
 def main() -> None:
     global _CONFIG, _RUNNER
     parser = argparse.ArgumentParser(
@@ -2900,12 +2992,22 @@ def main() -> None:
                         help="Largest run request body in bytes "
                         f"({_RUNNER_MAX_BODY_MIN}..{_RUNNER_MAX_BODY_MAX}, "
                         f"default {_RUNNER_MAX_BODY_DEFAULT})")
+    parser.add_argument("--image-skill", metavar="TIER:SKILL", action="append",
+                        default=[],
+                        help="Also emit .png/.jpg/.jpeg out files of this "
+                        "skill's runs as image resources (repeatable; "
+                        "default none)")
     parser.add_argument("--debug", action="store_true", help="Enable debug logging to stderr")
     parser.add_argument("--log-file", help="Log to file (implies --debug)")
     args = parser.parse_args()
 
     if (args.runner_url is None) != (args.runner_token_file is None):
         parser.error("--runner-url and --runner-token-file must be given together")
+
+    try:
+        image_skills = _parse_image_skills(args.image_skill)
+    except ValueError as exc:
+        parser.error(f"--image-skill: {exc}")
 
     # The URL is checked here and refuses start (exit 2); the runner is never
     # contacted at startup, and the token file is read at every run instead.
@@ -2943,6 +3045,7 @@ def main() -> None:
         runner_token_file=args.runner_token_file,
         runner_timeout_s=args.runner_timeout_s,
         runner_max_body=args.runner_max_body,
+        image_skills=image_skills,
     )
     _RUNNER = runner
     # SIGTERM takes the same exit path as stdin EOF: the runner session is

@@ -905,7 +905,10 @@ SUITES = [
     # work added group M, M1-M11 = 123; the security round 1 -> 2 added
     # J50, --require-token-file refusing MCP_PROXY_TOKEN, run RED first =
     # 124; the lingering close after an authenticated pre-body refusal added
-    # J51-J54, run RED first = 128), so a count that moves is the alarm, not noise.
+    # J51-J54, run RED first = 128; the security fix round (ts
+    # 20261202-121500) added A14 and B8, MCP_PROXY_FRAME_LIMIT set to each
+    # child's frame limit, RED first 2 of 2 = 130), so a count that moves is
+    # the alarm, not noise.
     ("mcp_proxy", run_mcp_proxy,
      "mcp-proxy, the aggregating relay: config refusals, eager start and "
      "duplicate-tool refusal, id/progress remapping, cancel forwarded with "
@@ -921,9 +924,10 @@ SUITES = [
      "on shutdown, NaN / over-long numbers refused -32700; the opt-in "
      "per-child relist (bool-only, default off byte-identical, name set "
      "frozen, stale on failure, coalesced, min interval, cancelled on "
-     "stop); a lingering close after an authenticated 413/415/405", 128),
+     "stop); a lingering close after an authenticated 413/415/405; "
+     "MCP_PROXY_FRAME_LIMIT in every child's environment", 130),
     # TYPED: a fixed case table (A 21, B 23, C 22, D 7, E 34, F 9, G 13,
-    # H 28, I 17, N 23 = 197), the rows of plan Steps 7-13, so a count that moves
+    # H 28, I 17, M 18, N 23 = 215), the rows of plan Steps 7-13, so a count that moves
     # is the alarm, not noise.  F9 (validation round 1) drives layer D live
     # through McpServer.run() -- the smoke probe answers -32602 now and no
     # longer reaches the catch-all.  E (Step 13, the spec's acceptance escape
@@ -971,7 +975,15 @@ SUITES = [
     # NAT64, the process-wide connection budget): 184 -> 192. The internal
     # egress allowlist (ADR 0033 addendum) added A20 and N23: 192 -> 194.
     # The per-file out/ encoding choice (ADR 0032 addendum) added A21, H27
-    # and H28: 194 -> 197.
+    # and H28: 194 -> 197. The per-skill out/ cap override (R-0069 task-074)
+    # added group M, M1-M13: 197 -> 210. The security fix round (ts
+    # 20261202-121500) added M14-M18 (MCP_PROXY_FRAME_LIMIT caps both reply
+    # bounds; absent unchanged, malformed or out of range refuses start),
+    # RED first 4 of 5 (M14 a no-regression guard): 210 -> 215. The review
+    # round added M19-M21 (the frame cap at its exact edge on the override
+    # and the process-wide path; _MAX_FRAME, _OVERRIDE_RESPONSE_BOUND and
+    # _RUNNER_OVERRIDE_RESPONSE_BOUND pinned to one value), pins that pass
+    # on arrival: 215 -> 218.
     ("mcp_sandbox", run_mcp_sandbox,
      "mcp-sandbox, the sandboxed script runner: the one JSON config file "
      "(unknown keys at the top and in limits, every numeric range at its "
@@ -1013,8 +1025,14 @@ SUITES = [
      "path cap, the worst-case reply serialized within 16 MiB) and the "
      "egress allowlist (the network object, the egress argv, the CONNECT "
      "proxy in-process, the network.internal IPv4:port allowlist, live "
-     "allowed/refused/direct/DNS/no-network rows)",
-     197),
+     "allowed/refused/direct/DNS/no-network rows) and the per-skill out/ "
+     "cap override (skill_out_overrides: 20 MiB / 128 ceilings, wildcard, "
+     "tier, duplicate and unknown-key refusals, the 64 MiB override reply "
+     "bound at its edge, run_script's skill member, 65 files / ~18 MiB "
+     "untruncated for the allowlisted skill only, in-process and live; "
+     "both reply bounds capped by mcp-proxy's MCP_PROXY_FRAME_LIMIT, at "
+     "the exact edge, and the three 64 MiB bounds pinned to one value)",
+     218),
     # TYPED: a fixed case table (A 9, B 10, C 6, D 8, E 5, F 14, G 4, H 6,
     # I 12, J 13, K 2, L 3 = 92), the rows of plan Steps 16, 17 and 18 (J1 is live:
     # INFO off macOS and under a nested Seatbelt, counted either way), so a
@@ -1023,7 +1041,12 @@ SUITES = [
     # The inputs group N (N1-N12, ADR 0032 inputs addendum) took it 103 -> 115,
     # run RED first (12 of 12 failed).  M9-M10 (.md as a text resource) took
     # it 115 -> 117, run RED first.  M15 (.docx as a blob resource) took it
-    # 135 -> 136.  K (validation round 1) is
+    # 135 -> 136.  Group P (R-0069 task-073 P1-P7, the --image-skill image
+    # resources, 7 of 7 RED; task-074's mcp-skill side P8-P12, P8 P9 P11 P12
+    # RED, P10 a no-regression guard) took it 136 -> 148.  The security fix
+    # round (ts 20261202-121500) added P13-P16 (an image's leading bytes must
+    # match its extension's signature), RED first 3 of 4 (P15 a no-regression
+    # guard): 148 -> 152.  K (validation round 1) is
     # layer D in-process (K1) and through McpServer.run() (K2) -- the smoke
     # probe answers -32602 now and no longer reaches the catch-all.  The
     # security round 1 -> 2 added B9, B10 (K3), I12 (M2), J11 (K4), J12 (M2)
@@ -1065,8 +1088,12 @@ SUITES = [
      "(staged as top-level files beside the bundle, an unresolved ref "
      "refused by index, flat safe unique names, strict base64, count and "
      "byte bounds shared with the bundle, never logged, the runner body cap "
-     "still applying)",
-     136),
+     "still applying) and the --image-skill allowlist (a .png/.jpg/.jpeg "
+     "blob resource only for a listed tier:skill, .json never, an invalid "
+     "entry refusing start; the run's skill tier/name sent to the runner, "
+     "its 64 MiB override answer cap, 128 out files shown; an image whose "
+     "leading bytes do not match its extension not emitted)",
+     152),
     # TYPED: a fixed case table (A 13, B 8, C 9, D 9, E 5, F 10, G 2, H 16,
     # I 11, J 2, K 18, L 10, M 9, N 15, O 19, P 18, Q 15, R 7, S 26, T 9 = 231): the skeleton
     # groups of plan step 3, the step 4 groups F, H, I, J, the step 5-6 groups

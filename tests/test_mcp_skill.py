@@ -216,6 +216,30 @@ decoded bytes shared with the bundle; the whole request still measured against
      logged, N11 end to end through the proxy and the stub (decoded digests),
      N12 over --runner-max-body refused before sending.
 
+Group P pins the allowlisted image emission (ai-soul R-0069 task-073; the
+ai-soul plan calls it "group M", taken here): --image-skill TIER:SKILL,
+repeatable, default none. Only a run whose (tier, skill) is listed also emits
+a .png as an image/png and a .jpg/.jpeg as an image/jpeg blob resource; every
+other run keeps the four document types; .json is never emitted. Each
+negative row carries a positive control. Written and run RED first.
+  P  images -- P1 an allowlisted out/x_img/p1-1.png is exactly one image/png
+     blob under skill-out://<skill>/x_img/p1-1.png, P2 a non-allowlisted
+     skill emits none, P3 .jpg/.JPEG are image/jpeg, P4 .json never, P5 the
+     same name in the other tier is not allowlisted, P6 an invalid entry
+     (shape, tier, name rule, wildcard, duplicate) refuses start with exit 2,
+     P7 the default is empty and the documents unchanged.
+     The mcp-skill side of task-074 (an in-test fake runner): P8 every
+     run_script carries skill "<tier>/<name>", P9 an allowlisted run reads an
+     answer past 16 MiB and refuses one past 64 MiB (+ the 64 KiB
+     allowance), P10 any other run keeps the 16 MiB cap, P11 up to 128 out
+     files shown, P12 the 64 MiB hand copy pinned to mcp-sandbox's
+     _OVERRIDE_RESPONSE_BOUND (read by AST, like I12).
+     Security fix round (ts 20261202-121500, F2): an image is typed by its
+     extension AND its leading bytes -- P13 a .png holding JPEG/SVG/HTML
+     bytes is not emitted and said so (the note never echoes content), P14
+     a .jpg/.JPEG holding PNG bytes likewise, P15 a valid png and jpeg still
+     emitted, P16 a file shorter than its signature not emitted.
+
 Usage:
   python3 tests/test_mcp_skill.py [--brief] [--keep]
 Exit code 0 iff every case passes.
@@ -266,6 +290,7 @@ GRP_L = "L. params schema"
 GRP_M = "M. documents"
 GRP_N = "N. inputs"
 GRP_O = "O. run meta"
+GRP_P = "P. images"
 LOGGER = "mcp-skill"
 
 GENERATOR = H.repo_path("Scripts", "amalgamate.py")
@@ -1965,6 +1990,7 @@ DELETE_WAIT_S = 5.0          # I11: the proxy logs the closed session within
 BIG_RESPONSE = 32 * 1024 * 1024 + 65536   # I8: far past the JSON answer cap
 SANDBOX_BOUND_EXPECTED = 16 * 1024 * 1024  # I12: mcp-sandbox's _RESPONSE_BOUND (A9)
 FRAMING_ALLOWANCE_MAX = 65536              # I12: the cap's allowance over it, at most
+OVERRIDE_BOUND_EXPECTED = 64 * 1024 * 1024  # P12: mcp-sandbox's _OVERRIDE_RESPONSE_BOUND
 RUN_ANSWER_MAX = 100000      # J12: ADR 0013's verbatim class, the run answer's ceiling
 J9_MAX_BODY = 65536          # J9: --runner-max-body
 J9_BLOB = 60 * 1024          # J9: bytes of \x01 (utf8 ~360 KiB, b64 ~80 KiB)
@@ -2137,6 +2163,7 @@ class _FakeRunner:
     def __init__(self):
         self.lock = threading.Lock()
         self.requests = []
+        self.calls = []                   # tools/call `arguments` (group P)
         self.mode = "ok"
         self.location = None
         self.served_404 = 0
@@ -2217,6 +2244,8 @@ class _FakeRunner:
         method, rid = msg.get("method"), msg.get("id")
         self._record(h, "POST", method)
         with self.lock:
+            if method == "tools/call":
+                self.calls.append((msg.get("params") or {}).get("arguments"))
             mode, location = self.mode, self.location
             first_404 = mode == "404-once" and self.served_404 == 0
             if method == "tools/call" and (mode == "404" or first_404):
@@ -2311,8 +2340,9 @@ class _FakeRunner:
         self.httpd.server_close()
 
 
-def _sandbox_response_bound():
-    """mcp-sandbox's _RESPONSE_BOUND, read from its source by AST (I12):
+def _sandbox_response_bound(name="_RESPONSE_BOUND"):
+    """mcp-sandbox's _RESPONSE_BOUND (or `name`, e.g. P12's
+    _OVERRIDE_RESPONSE_BOUND), read from its source by AST (I12):
     each top-level `NAME = <int arithmetic>` is evaluated in order, so
     `16 * _MIB` resolves through `_MIB` -- the server is never imported."""
     with open(SANDBOX_SERVER, "r", encoding="utf-8") as fh:
@@ -2338,7 +2368,7 @@ def _sandbox_response_bound():
                 names[node.targets[0].id] = ev(node.value)
             except ValueError:
                 continue
-    return names.get("_RESPONSE_BOUND")
+    return names.get(name)
 
 
 def _token_file(fx, label, token):
@@ -4904,6 +4934,378 @@ def _run_meta(suite, fx):
 
 
 # ---------------------------------------------------------------------------
+# P: allowlisted image emission (ai-soul R-0069 task-073)
+# ---------------------------------------------------------------------------
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe not inspected"
+JPG_BYTES = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\xff\xd9"
+
+
+def _img_wire(out_files, skill, tier, allow):
+    """The wire result of a run of (tier, skill) that produced `out_files`
+    with --image-skill set to `allow` (a list of (tier, skill) pairs); the
+    module's _CONFIG is restored afterwards."""
+    mod = _mod()
+    if "image_skills" not in getattr(mod.SkillConfig, "_fields", ()):
+        raise AssertionError("SkillConfig has no image_skills setting")
+    meta = {"skill": skill, "tier": tier, "file": "scripts/run.py"}
+    saved_cfg, saved_call = mod._CONFIG, mod.handle_skill_call
+    mod._CONFIG = saved_cfg._replace(image_skills=frozenset(allow))
+    mod.handle_skill_call = lambda _args: mod._sanitize_run_result(
+        _doc_result(out_files), meta)
+    try:
+        reply = mod.McpServer()._handle_tool_call(
+            1, {"name": TOOL, "arguments": {"function": "run",
+                                            "params": {}}})
+    finally:
+        mod._CONFIG, mod.handle_skill_call = saved_cfg, saved_call
+    return reply.get("result") or {}
+
+
+def _img_res(result):
+    return [c.get("resource") or {} for c in _resources(result)]
+
+
+def _run_images(suite, fx):
+    allow = [("household", "documents")]
+    png = {"path": "x_img/p1-1.png", "encoding": "base64",
+           "content": _b64(PNG_BYTES)}
+
+    def allowlisted_png():
+        """P1: an allowlisted (tier, skill) writing out/x_img/p1-1.png gets
+        exactly one image/png blob resource, the uri's segments as they are,
+        the bytes intact, no base64 in the text part."""
+        result = _img_wire([png], "documents", "household", allow)
+        res = _img_res(result)
+        want = [{"uri": "skill-out://documents/x_img/p1-1.png",
+                 "mimeType": "image/png", "blob": _b64(PNG_BYTES)}]
+        problems = []
+        if res != want:
+            problems.append("resources %r, want %r" % (res, want))
+        if _b64(PNG_BYTES) in _doc_text(result):
+            problems.append("the base64 is in the text part")
+        if result.get("isError") is not False:
+            problems.append("isError %r" % (result.get("isError"),))
+        return problems, ["resources   : %d" % len(res)]
+    _guard(suite, GRP_P, "P1 allowlisted-png-is-one-blob-resource",
+           allowlisted_png)
+
+    def not_allowlisted():
+        """P2: the same file from a skill NOT on the allowlist is no
+        resource block (control: the allowlisted skill gets one)."""
+        problems = []
+        control = _img_res(_img_wire([png], "documents", "household", allow))
+        if len(control) != 1:
+            problems.append("control: allowlisted skill got %d resources"
+                            % len(control))
+        result = _img_wire([png], "other", "household", allow)
+        if _resources(result):
+            problems.append("non-allowlisted skill emitted %r"
+                            % (_img_res(result),))
+        if "x_img/p1-1.png" not in _doc_text(result):
+            problems.append("the out file is not listed in the text part")
+        return problems, []
+    _guard(suite, GRP_P, "P2 non-allowlisted-skill-emits-no-image", not_allowlisted)
+
+    def jpeg():
+        """P3: .jpg and .JPEG (any case) are image/jpeg blobs for an
+        allowlisted skill; the uri keeps the raw case."""
+        result = _img_wire([
+            {"path": "x_img/p1-2.jpg", "encoding": "base64",
+             "content": _b64(JPG_BYTES)},
+            {"path": "x_img/p2-1.JPEG", "encoding": "base64",
+             "content": _b64(JPG_BYTES)}], "documents", "household", allow)
+        want = [{"uri": "skill-out://documents/x_img/p1-2.jpg",
+                 "mimeType": "image/jpeg", "blob": _b64(JPG_BYTES)},
+                {"uri": "skill-out://documents/x_img/p2-1.JPEG",
+                 "mimeType": "image/jpeg", "blob": _b64(JPG_BYTES)}]
+        res = _img_res(result)
+        return ([] if res == want else
+                ["resources %r, want %r" % (res, want)]), []
+    _guard(suite, GRP_P, "P3 jpg-and-jpeg-are-image-jpeg", jpeg)
+
+    def no_json():
+        """P4: a .json is never emitted, even for an allowlisted skill
+        (control: the png beside it is)."""
+        result = _img_wire([
+            {"path": "x.json", "encoding": "utf8", "content": "{\"a\": 1}\n"},
+            png], "documents", "household", allow)
+        uris = [r.get("uri") for r in _img_res(result)]
+        want = ["skill-out://documents/x_img/p1-1.png"]
+        return ([] if uris == want else
+                ["uris %r, want %r" % (uris, want)]), []
+    _guard(suite, GRP_P, "P4 json-never-emitted", no_json)
+
+    def other_tier():
+        """P5: the same skill name in the other tier is not allowlisted
+        (control: the configured tier is)."""
+        problems = []
+        if len(_img_res(_img_wire([png], "documents", "household",
+                                  allow))) != 1:
+            problems.append("control: household documents emitted no image")
+        res = _img_res(_img_wire([png], "documents", "private", allow))
+        if res:
+            problems.append("private documents emitted %r" % (res,))
+        res = _img_res(_img_wire([png], "documents", "household",
+                                 [("private", "documents")]))
+        if res:
+            problems.append("household documents emitted under a private "
+                            "allowlist entry: %r" % (res,))
+        return problems, []
+    _guard(suite, GRP_P, "P5 same-name-other-tier-not-allowlisted",
+           other_tier)
+
+    def invalid_refused():
+        """P6: an invalid --image-skill entry refuses start (exit 2, one
+        error line naming the flag); a valid one starts (control)."""
+        problems = []
+        rc, err = _start_rc("--image-skill", "household:documents",
+                            "--image-skill", "private:pdf-text.v2")
+        if rc != 0:
+            problems.append("control: valid entries rc %r (%s)"
+                            % (rc, err.strip()[-160:]))
+        bad = (["documents"], ["household:"], [":documents"],
+               ["public:documents"], ["household:Documents"],
+               ["household:*"], ["*:documents"], ["household:doc/x"],
+               ["household:a:b"], ["household:../x"], ["household: docs"],
+               ["household:documents", "household:documents"])
+        for entries in bad:
+            argv = []
+            for entry in entries:
+                argv += ["--image-skill", entry]
+            rc, err = _start_rc(*argv)
+            lines = [ln for ln in err.strip().splitlines()
+                     if "error:" in ln]
+            if rc != 2:
+                problems.append("%r: rc %r, want 2" % (entries, rc))
+            elif len(lines) != 1 or "--image-skill" not in lines[0]:
+                problems.append("%r: error lines %r" % (entries, lines))
+        return problems, []
+    _guard(suite, GRP_P, "P6 invalid-allowlist-entry-refuses-start",
+           invalid_refused)
+
+    def default_unchanged():
+        """P7: with no setting the allowlist is empty: no image resource for
+        any skill, the documents still emitted as before."""
+        mod = _mod()
+        problems = []
+        if getattr(mod._CONFIG, "image_skills", None) != frozenset():
+            problems.append("default image_skills %r, want frozenset()"
+                            % (getattr(mod._CONFIG, "image_skills", None),))
+        result = _doc_wire([png, {"path": "r.pdf", "encoding": "base64",
+                                  "content": _b64(PDF_BYTES)}],
+                           skill="documents")
+        uris = [r.get("uri") for r in _img_res(result)]
+        if uris != ["skill-out://documents/r.pdf"]:
+            problems.append("default uris %r, want only the pdf" % (uris,))
+        return problems, []
+    _guard(suite, GRP_P, "P7 default-no-image-emission", default_unchanged)
+
+    # ----- R-0069 task-074, the mcp-skill side: skill identity, override
+    # response bound, out files shown -----
+
+    def fake_run(label, body, flags=(), timeout=RUN_RPC_TIMEOUT):
+        def fn():
+            _require_server()
+            root = _run_root(fx, label, lambda r: _run_skill(r, "runner"))
+            tok = _token_file(fx, label, secrets.token_urlsafe(36))
+            fake = _FakeRunner()
+            try:
+                with _runner_client(fake.url, tok, "--household-root", root,
+                                    *flags, timeout=timeout) as cl:
+                    return body(cl, fake)
+            finally:
+                fake.close()
+        return fn
+
+    def identity(cl, fake):
+        """P8: every run_script carries skill = "<tier>/<name>"."""
+        problems = []
+        res = _run_call(cl, "runner", "scripts/run.py")
+        if not _ran(res, FAKE_OK, "control run", problems):
+            return problems, []
+        with fake.lock:
+            calls = list(fake.calls)
+        args = calls[-1] if calls else None
+        params = (args or {}).get("params") or {}
+        if (args or {}).get("function") != "run_script":
+            problems.append("last call %r is not run_script" % (args,))
+        if params.get("skill") != "household/runner":
+            problems.append("run_script skill %r, want 'household/runner'"
+                            % (params.get("skill"),))
+        return problems, ["skill       : %r" % (params.get("skill"),)]
+    _guard(suite, GRP_P, "P8 run-sends-skill-tier-and-name",
+           fake_run("p8", identity))
+
+    over16 = SANDBOX_BOUND_EXPECTED + FRAMING_ALLOWANCE_MAX + 1
+    over64 = OVERRIDE_BOUND_EXPECTED + FRAMING_ALLOWANCE_MAX + 1
+
+    def allowlisted_bound(cl, fake):
+        """P9: an allowlisted run accepts a valid answer past 16 MiB + the
+        allowance and still refuses one past 64 MiB + the allowance."""
+        problems = []
+        fake.set_mode("valid:%d" % over16)
+        res = _run_call(cl, "runner", "scripts/run.py")
+        _ran(res, "x" * 64, "an allowlisted %d-byte answer" % over16,
+             problems)
+        fake.set_mode("valid:%d" % over64)
+        res = _run_call(cl, "runner", "scripts/run.py")
+        _run_refused(res, "an allowlisted %d-byte answer" % over64, problems)
+        fake.set_mode("ok")
+        return problems, []
+    _guard(suite, GRP_P, "P9 allowlisted-run-accepts-up-to-64mib",
+           fake_run("p9", allowlisted_bound,
+                    ("--image-skill", "household:runner"), timeout=180.0))
+
+    def other_bound(cl, fake):
+        """P10: a run NOT on the allowlist still refuses a valid answer past
+        16 MiB + the allowance (control: one at 16 MiB is read)."""
+        problems = []
+        fake.set_mode("valid:%d" % SANDBOX_BOUND_EXPECTED)
+        res = _run_call(cl, "runner", "scripts/run.py")
+        _ran(res, "x" * 64, "control: a 16 MiB answer", problems)
+        fake.set_mode("valid:%d" % over16)
+        res = _run_call(cl, "runner", "scripts/run.py")
+        _run_refused(res, "a non-allowlisted %d-byte answer" % over16,
+                     problems)
+        fake.set_mode("ok")
+        return problems, []
+    _guard(suite, GRP_P, "P10 non-allowlisted-run-keeps-16mib-cap",
+           fake_run("p10", other_bound,
+                    ("--image-skill", "household:other"), timeout=120.0))
+
+    def many_out_files():
+        """P11: up to 128 out files are rendered (65 pngs of an allowlisted
+        run: 65 listed, 65 resources); the 129th is counted, not shown."""
+        problems = []
+        pngs = [{"path": "x_img/p%d-1.png" % i, "encoding": "base64",
+                 "content": _b64(PNG_BYTES)} for i in range(1, 66)]
+        result = _img_wire(pngs, "documents", "household", allow)
+        text = _doc_text(result)
+        missing = [p["path"] for p in pngs
+                   if "[out/%s]" % p["path"] not in text]
+        if missing:
+            problems.append("%d of 65 out files not listed (first %r)"
+                            % (len(missing), missing[0]))
+        if "not shown]" in text:
+            problems.append("65 out files: a not-shown line")
+        if len(_resources(result)) != 65:
+            problems.append("%d resources, want 65"
+                            % len(_resources(result)))
+        txts = [{"path": "f%03d.txt" % i, "encoding": "utf8",
+                 "content": "k\n"} for i in range(129)]
+        text = _doc_text(_doc_wire(txts))
+        if "[out/f127.txt]" not in text:
+            problems.append("the 128th out file is not shown")
+        if "[out/f128.txt]" in text or "[1 more out file(s) not shown]" \
+                not in text:
+            problems.append("the 129th out file is not counted as not shown")
+        return problems, []
+    _guard(suite, GRP_P, "P11 up-to-128-out-files-shown", many_out_files)
+
+    def override_pin():
+        """P12: the hand copy of mcp-sandbox's _OVERRIDE_RESPONSE_BOUND
+        equals it (64 MiB), and the override cap adds the same framing
+        allowance as _RUNNER_MAX_RESPONSE."""
+        problems = []
+        bound = _sandbox_response_bound("_OVERRIDE_RESPONSE_BOUND")
+        if bound != OVERRIDE_BOUND_EXPECTED:
+            problems.append("mcp-sandbox's _OVERRIDE_RESPONSE_BOUND is %r, "
+                            "want %d" % (bound, OVERRIDE_BOUND_EXPECTED))
+        mod = _mod()
+        copy = getattr(mod, "_RUNNER_OVERRIDE_RESPONSE_BOUND", None)
+        if copy != OVERRIDE_BOUND_EXPECTED:
+            problems.append("_RUNNER_OVERRIDE_RESPONSE_BOUND is %r, want %d"
+                            % (copy, OVERRIDE_BOUND_EXPECTED))
+        cap = getattr(mod, "_RUNNER_OVERRIDE_MAX_RESPONSE", None)
+        want = (copy or 0) + (mod._RUNNER_MAX_RESPONSE
+                              - mod._RUNNER_RESPONSE_BOUND)
+        if cap != want:
+            problems.append("_RUNNER_OVERRIDE_MAX_RESPONSE %r, want %d"
+                            % (cap, want))
+        return problems, ["bound       : %r" % (bound,)]
+    _guard(suite, GRP_P, "P12 override-bound-is-sandbox-override-bound",
+           override_pin)
+
+    # ----- security fix round (ts 20261202-121500, F2): an image is typed
+    # by its extension AND its leading signature bytes -----
+
+    def _sig_refused(path, data, label, problems):
+        """One allowlisted out file `path` holding `data`: no resource, the
+        text part names it `not emitted`, and the reason echoes no byte of
+        the content (the marker inside `data` never reaches the note)."""
+        result = _img_wire([{"path": path, "encoding": "base64",
+                             "content": _b64(data)}],
+                           "documents", "household", allow)
+        res = _img_res(result)
+        if res:
+            problems.append("%s: emitted %r" % (label, res))
+        text = _doc_text(result)
+        note = "[out/%s not emitted as a document" % path
+        lines = [ln for ln in text.splitlines() if note in ln]
+        if not lines:
+            problems.append("%s: the text part does not say %s was not "
+                            "emitted: %r" % (label, path, text[:200]))
+        elif any("tf-sig-marker" in ln for ln in lines):
+            problems.append("%s: the note echoes the content: %r"
+                            % (label, lines[0][:200]))
+
+    def png_foreign():
+        """P13: a .png holding JPEG, SVG or HTML bytes is not emitted and
+        the text part says so (control: a real png beside them is)."""
+        problems = []
+        foreign = (("jpeg bytes", JPG_BYTES + b"tf-sig-marker"),
+                   ("svg bytes", b"<svg xmlns='http://www.w3.org/2000/svg'>"
+                                 b"tf-sig-marker</svg>"),
+                   ("html bytes", b"<!doctype html><script>tf-sig-marker"
+                                  b"</script>"))
+        for label, data in foreign:
+            _sig_refused("x_img/p1-1.png", data, label, problems)
+        if len(_img_res(_img_wire([png], "documents", "household",
+                                  allow))) != 1:
+            problems.append("control: a real png emitted no resource")
+        return problems, []
+    _guard(suite, GRP_P, "P13 png-with-foreign-bytes-not-emitted", png_foreign)
+
+    def jpg_png_bytes():
+        """P14: a .jpg and a .JPEG holding PNG bytes are not emitted and the
+        text part says so."""
+        problems = []
+        for path in ("x_img/p1-2.jpg", "x_img/p2-1.JPEG"):
+            _sig_refused(path, PNG_BYTES + b"tf-sig-marker", path, problems)
+        return problems, []
+    _guard(suite, GRP_P, "P14 jpg-with-png-bytes-not-emitted", jpg_png_bytes)
+
+    def sig_valid():
+        """P15: a png and a jpeg whose signatures match are still emitted,
+        each with no `not emitted` note (no-regression guard)."""
+        result = _img_wire([
+            png, {"path": "x_img/p1-2.jpg", "encoding": "base64",
+                  "content": _b64(JPG_BYTES)}], "documents", "household",
+            allow)
+        problems = []
+        mimes = [r.get("mimeType") for r in _img_res(result)]
+        if mimes != ["image/png", "image/jpeg"]:
+            problems.append("mime types %r, want png then jpeg" % (mimes,))
+        if "not emitted" in _doc_text(result):
+            problems.append("a `not emitted` note for a valid image")
+        return problems, []
+    _guard(suite, GRP_P, "P15 valid-png-and-jpeg-still-emitted", sig_valid)
+
+    def sig_short():
+        """P16: an image shorter than its signature (empty, one byte short,
+        a correct prefix cut) is not emitted and the text part says so."""
+        problems = []
+        cases = (("x_img/e.png", b""), ("x_img/s.png", PNG_BYTES[:7]),
+                 ("x_img/e.jpg", b""), ("x_img/s.jpeg", JPG_BYTES[:2]))
+        for path, data in cases:
+            _sig_refused(path, data, "%s (%d bytes)" % (path, len(data)),
+                         problems)
+        return problems, []
+    _guard(suite, GRP_P, "P16 short-image-not-emitted", sig_short)
+
+
+# ---------------------------------------------------------------------------
 # driver
 # ---------------------------------------------------------------------------
 
@@ -4928,6 +5330,7 @@ def run(opts=None):
         _run_documents(suite, fx)
         _run_inputs(suite, fx)
         _run_meta(suite, fx)
+        _run_images(suite, fx)
     finally:
         _close_live()
         fx.cleanup()
