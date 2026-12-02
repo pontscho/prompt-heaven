@@ -927,7 +927,7 @@ SUITES = [
      "stop); a lingering close after an authenticated 413/415/405; "
      "MCP_PROXY_FRAME_LIMIT in every child's environment", 130),
     # TYPED: a fixed case table (A 21, B 23, C 22, D 7, E 34, F 9, G 13,
-    # H 28, I 17, M 18, N 23 = 215), the rows of plan Steps 7-13, so a count that moves
+    # H 28, I 17, M 21, N 23 = 218), the rows of plan Steps 7-13, so a count that moves
     # is the alarm, not noise.  F9 (validation round 1) drives layer D live
     # through McpServer.run() -- the smoke probe answers -32602 now and no
     # longer reaches the catch-all.  E (Step 13, the spec's acceptance escape
