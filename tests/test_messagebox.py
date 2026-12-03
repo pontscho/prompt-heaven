@@ -1573,8 +1573,11 @@ def _run_e(suite, fx):
         w = World(fx, "e14")
         c = w.server()
         w.other()
-        registered(w, c)
-        peer_id = read_json(os.path.join(w.spool(), "owner.json"))["peerId"]
+        # `registered` turns true before the poller writes owner.json: wait for the file
+        owner = os.path.join(w.spool(), "owner.json")
+        if not (registered(w, c) and wait_for(lambda: os.path.exists(owner))):
+            return ["the session did not register and write owner.json"], ()
+        peer_id = read_json(owner)["peerId"]
         # the hub loses us and cannot take a re-register: a poll 404 sets the flag
         w.hub.fault("register", "status", status=503, count=50, retry_after=60)
         w.hub.forget_peer(peer_id)
