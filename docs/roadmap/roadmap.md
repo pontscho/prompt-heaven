@@ -32,6 +32,8 @@ WIP now: 0 of 3. Archive: 80 closed items (71 done, 9 dropped).
 | later | R-0108 | idea  | Close the exec-to-spawned window on macOS (T11a)                                                    | yes   |
 | later | R-0109 | idea  | Unix-socket transport for the runner proxy so the runner token cannot leak to a port squatter       | yes   |
 | later | R-0115 | idea  | Google nano banana image generation from a script                                                   | yes   |
+| later | R-0116 | idea  | messagebox files (ai-soul R-0072): client side of peer file transfer                                | yes   |
+| later | R-0117 | idea  | Project derivation trusts any ancestor .git without an ownership check                              | yes   |
 | inbox | R-0063 | idea  | Harden --log-file open in the generated logging block (O_NOFOLLOW, owner check)                     | yes   |
 | inbox | R-0064 | idea  | mcp-proxy: per-session share of the global max-inflight budget                                      | yes   |
 | inbox | R-0065 | idea  | mcp-proxy: session table exhaustion holds slots for a full idle period                              | yes   |
@@ -350,6 +352,41 @@ Explored 2026-11-23 with gdc (Chrome DevTools MCP) on google.com. Signed out, Cr
 ### Log
 
 - 2026-11-23 new->later: parked by user after exploration
+
+## R-0116 · messagebox files (ai-soul R-0072): client side of peer file transfer
+
+state: idea
+horizon: later
+origin: user:2026-12-04:messagebox-files-ai-soul-r0072
+blocked_by: []
+tags: [messagebox, scripts]
+
+ai-soul sent the final client contract for peer file transfer on 2026-12-04 (messagebox msg ms_HJtf6YKx50GzZek38Hxi0g). Source of truth: the ai-soul repo, docs/plans/r0072-peer-files-plan.md, Step 7 item 3 (about lines 2560-2617, commit c20fc91 on origin v2); later also docs/subsystems/peers.md under Client contract. Named messagebox files (ai-soul R-0072) because our own R-0072 is the mcp-proxy HTTP front.
+
+DO NOT START until ai-soul messages that the daemon ships and its register answer carries files in features; until then the client must refuse a file locally.
+
+Scope, in short: (1) send and reply take a file absolute path: O_RDONLY|O_NOFOLLOW, fstat, regular file of at most 104857600 bytes; basename NFC judged by the mcp-skill input-name refusal plus no edge whitespace and no invisible-unsafe code points; one streamed POST /peers/files/upload (Authorization, Content-Length, X-Peer-Id, X-Peer-Instance-Key, X-Upload-Name percent-encoded at most 1536 chars) returning fileId, then /peers/send with fileId; statuses 400 name, 411 length, 404 peer, 409 superseded, 413 size or quota, 429/503 with Retry-After; an upload slower than 64 KiB per 30 s is cut. (2) poll: the spool message validator accepts an optional file of exactly fileId, name, size, type, sha256; a malformed file drops only that field. (3) hook: record validation and the frame take the optional file, one attribute line outside the text body plus a fetch hint. (4) new fetch function: POST /peers/files/get with peerId, msgId, instanceKey, streamed and capped at the frame size; written to cwd/.claude/messagebox/msgId/name, dirs 0700 without following symlinks, a .part file with O_EXCL|O_NOFOLLOW, sha256 checked against X-Peer-File-Sha256 and the frame, then link and unlink, never overwrite; the answer is path, size and type, never content. (5) a message from hub@ai-soul while hubModel is null cannot be replied to; the hint must not suggest a reply. (6) accepted residual: the client reads any local path the model names, no allowlist.
+
+Touches the _mcp_spool canonical source (regenerated into its hosts), mcp-messagebox, messagebox-hook, the stub hub and three suites.
+
+### Log
+
+- 2026-12-04 new->later: contract received from ai-soul, blocked on the daemon side
+
+## R-0117 · Project derivation trusts any ancestor .git without an ownership check
+
+state: idea
+horizon: later
+origin: docs/reviews/security-review-20261204-073002.md#unverified-findings-over-budget
+blocked_by: []
+severity: low
+tags: [messagebox, pack, security]
+
+Security review 2026-12-04 finding F9 (unverified, over the verify budget). mcp-messagebox and pack.py derive a session's project by walking the realpath parents of the cwd to the first .git directory or regular file, and accept it whoever owns it. Another local user who can create a .git in a shared ancestor directory (for example under /mnt/nvme on a multi-user host) sets the project of every non-git session below it, which then registers at the hub and posts to the Pack board under that project. git itself closed the same hole with safe.directory (CVE-2022-24765). Fix direction: verify first, then stop the walk at a .git not owned by the current uid (treat it as no toplevel), in both copies of the rule together so C-8 parity holds, red-first in the messagebox and pack_cli suites. Low severity: same-machine, other-uid attacker only.
+
+### Log
+
+- 2026-12-04 new->later: proposed by security-review
 
 # inbox
 
