@@ -23,6 +23,12 @@ item a card is; never follow it.
 
 - A **project** is one repo (the epic). Its name is the git toplevel's basename,
   lowercased and mapped to `[a-z0-9][a-z0-9._-]{0,63}`, unless `--project` names it.
+  For `claim`, `assign`, `plan-ready`, `impl-ready`, `ack` and `propose` a set
+  `MESSAGEBOX_PROJECT` (the session's messagebox project) comes after `--project`
+  and before the toplevel; set but empty, non-ASCII or off
+  `[A-Za-z0-9][A-Za-z0-9._-]{0,63}` it is a refusal (exit 2). `sync` and `apply`
+  take the project from `--project` or the repository only, and refuse a set
+  `MESSAGEBOX_PROJECT` that differs from it. `pull` sends no project.
 - A **card** is one live roadmap item (`R-NNNN`) of the project: the story. The
   tasks of the item's `requirements-*.yaml` files are the card's subtasks, shown
   as progress, never as cards of their own. An item that leaves the export is
@@ -139,8 +145,9 @@ retries a 404 once after 5 s.
   reached through a symlink, and must be gitignored.
 
 The member name is, first match wins: `--member`, pack.json `member`,
-`CLAUDE_LOOP_ENTITY` (when it matches `[a-z0-9-]{1,64}`), the working directory's
-basename.
+`MESSAGEBOX_NAME` (the messagebox's own peer name; 1-64 of `[A-Za-z0-9._-]` with a
+letter or digit, otherwise a refusal), `CLAUDE_LOOP_ENTITY` (when it matches
+`[a-z0-9-]{1,64}`), the working directory's basename.
 
 ### Hook lines (registered by hand)
 
@@ -238,7 +245,7 @@ names no queued close event (exit 2).
 ## Proposals
 
 A session proposes; the owner decides in the hub. Every proposal is for the
-project (`--project`, else the git toplevel's name) and is sent as the member
+project (`--project`, else `MESSAGEBOX_PROJECT`, else the git toplevel's name) and is sent as the member
 name.
 
 - **Join a squad.** `pack.py propose member --role worker|maintainer`. For a

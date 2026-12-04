@@ -3,7 +3,7 @@ name: mcp-messagebox
 type: component
 status: active
 title: mcp-messagebox — peer messages between one user's Claude Code sessions
-description: The stdio MCP server behind one messagebox_call tool (info, list, send, reply, ack, status) that registers its Claude Code session at the ai-soul hub, polls it and writes inbound messages to a private per-session spool, and its other half, the messagebox-hook asyncRewake script that reads only that spool and hands the messages to the model in a nonce-framed block with no network; the MESSAGEBOX_* environment and the fail-closed activation, the hub client's token, redirect and size rules, the ack state machine, the _mcp_spool canonical source both carry whole, the text rule that refuses rather than sanitizes, cancel, how it is tested against the stub hub, and what it declares rather than gates.
+description: The stdio MCP server behind one messagebox_call tool (info, list, send, reply, ack, status) that registers its Claude Code session at the ai-soul hub, polls it and writes inbound messages to a private per-session spool, and its other half, the messagebox-hook asyncRewake script that reads only that spool and hands the messages to the model in a nonce-framed block with no network; the MESSAGEBOX_* environment and the fail-closed activation, the R-0074 (name, project) peer identity with its keyed protocol, legacy latch and two terminal states, the hub client's token, redirect and size rules, the ack state machine, the _mcp_spool canonical source both carry whole, the text rule that refuses rather than sanitizes, cancel, how it is tested against the stub hub, and what it declares rather than gates.
 sources:
   - Scripts/mcp-messagebox.py
   - Scripts/messagebox-hook.py
@@ -12,11 +12,13 @@ sources:
   - tests/test_messagebox.py
   - tests/test_messagebox_hook.py
 verified:
-  commit: b1b396e
-  date: 2026-11-13
+  commit: 5857bcf
+  date: 2026-12-04
 links:
   - scripts
   - tests
+  - pack
+  - security-review-20261204-073002
   - generated-regions
   - hooks
   - 0014-a-canonical-source-is-a-domain
@@ -51,7 +53,11 @@ through the hook's framed block (see "The hook" below).
 **Status of this page.** The server, the hook, the spool source, the stub hub and
 both suites landed in `2191df6`. The hook's bounded startup wait came in
 `d33c1e1`, the `unknown`-row status fix in `67afa1c`, and the function-less-call
-refusal in `95ea101`. This page is verified against `b1b396e`. The hub belongs to
+refusal in `95ea101`. R-0074, the (name, project) peer identity with the keyed
+protocol and the two terminal states, came in `5857bcf`, with a code-mode
+security review (APPROVE, three LOW verified, F9-F14 left unverified over the
+verify budget) [[security-review-20261204-073002]]. This page is verified
+against `5857bcf`. The hub belongs to
 ai-soul, not to this repo: this page describes the client and the
 [stub](#how-it-is-tested) that models the hub, and it makes no claim about the
 real hub's code. No ADR covers this design yet. No skill doc exists for it either:
@@ -92,11 +98,22 @@ raises `Scripts/mcp-messagebox.py:config_from_env`:
   no one: `MESSAGEBOX_SESSIONS_DIR`, `MESSAGEBOX_ROOT` and `MESSAGEBOX_WALK_PID`.
   `MESSAGEBOX_POLL_MS_FOR_TEST` is honoured only when `MESSAGEBOX_SESSIONS_DIR` is
   also set `Scripts/mcp-messagebox.py`.
-- `CLAUDE_LOOP_ENTITY` — the requested peer name, see "The requested name" below.
+- `MESSAGEBOX_NAME` — the session's name at the hub, `[A-Za-z0-9._-]{1,64}`
+  with at least one ASCII letter or digit (pack.py's member rule). Empty counts
+  as unset.
+- `MESSAGEBOX_PROJECT` — the session's project, `''` or `[A-Za-z0-9._-]{1,64}`.
+  Set to `''` it is an explicit empty project, not "unset".
+- `CLAUDE_LOOP_ENTITY` — the requested peer name when `MESSAGEBOX_NAME` is not
+  set, see "The requested name" below.
 
-**The requested name.** The name sent at register is `CLAUDE_LOOP_ENTITY` when
-`Scripts/claude-loop.sh` runs with `--entity NAME` (it exports the variable, and
-unsets it without `--entity`), else the basename of the owner's cwd. The entity
+A set `MESSAGEBOX_NAME` or `MESSAGEBOX_PROJECT` off its grammar fails
+**closed**: `config_from_env` records an identity problem and activation stops
+with it as the inactive reason `Scripts/mcp-messagebox.py:config_from_env`.
+
+**The requested name.** The name sent at register is `MESSAGEBOX_NAME` when set,
+else `CLAUDE_LOOP_ENTITY` when `Scripts/claude-loop.sh` runs with `--entity NAME`
+(it exports the variable, and unsets it without `--entity`), else the basename of
+the owner's cwd `Scripts/mcp-messagebox.py:_activate`. The entity
 must match `[a-z0-9-]{1,64}` `Scripts/mcp-messagebox.py:_ENTITY_RE`; any other
 value is logged once and ignored, so the cwd basename is used
 `Scripts/mcp-messagebox.py:config_from_env`. This change is a deliberate
@@ -111,6 +128,22 @@ Code release: run `Scripts/claude-loop.sh --entity x` from a repo with
 `.claude/tmp/checkpoint-x.md`, call `messagebox_call` `info`, and expect the
 name `x` (or `x-2` when a stale `x` is still live at the hub).
 
+**The project (R-0074).** A peer is `(name, project)` per user. The project is
+`MESSAGEBOX_PROJECT` when set (`''` included), else derived from the owner's
+cwd by pack.py's rule: the git toplevel found without spawning git (the first
+ancestor holding a `.git` that `lstat` shows as a directory or a regular file;
+a symlinked `.git` does not count) `Scripts/mcp-messagebox.py:_find_toplevel`,
+its basename lower-cased and mapped to the board's project grammar, `''` when
+nothing is left `Scripts/mcp-messagebox.py:_project_of`, and `''` outside a git
+tree or for a relative cwd `Scripts/mcp-messagebox.py:_derived_project`. So a
+session's messagebox project is its [[pack]] project. Two identities are
+refused locally before any register: the name `hub` with an empty project
+(the hub's own) and the hosts the hub reserves, `ai-soul` and `device`, all
+case-insensitive `Scripts/mcp-messagebox.py:_identity_problem`
+`Scripts/mcp-messagebox.py:_RESERVED_HOSTS`. The address a peer shows and
+takes is `name`, or `name:project` for a non-empty project
+`Scripts/mcp-messagebox.py:_address`.
+
 **The server always starts and answers the protocol.** It registers and polls
 only when every condition holds, checked in this order
 `Scripts/mcp-messagebox.py:_activate`:
@@ -118,12 +151,14 @@ only when every condition holds, checked in this order
 1. not disabled;
 2. a usable hub URL;
 3. a token file path;
-4. an owning session, found by walking up the parent chain from the server's
+4. a `MESSAGEBOX_NAME` / `MESSAGEBOX_PROJECT` on its grammar, when set;
+5. an owning session, found by walking up the parent chain from the server's
    parent to the first pid that has a valid sessions file
    `Scripts/mcp-messagebox.py:find_owner`;
-5. an owner `entrypoint` of `cli`, unless `MESSAGEBOX_FORCE=1`;
-6. a token file that passes every check;
-7. a spool the process could create, check and `flock`.
+6. a (name, project, host) that is not reserved at the hub;
+7. an owner `entrypoint` of `cli`, unless `MESSAGEBOX_FORCE=1`;
+8. a token file that passes every check;
+9. a spool the process could create, check and `flock`.
 
 Any failure, an unexpected exception included, becomes the inactive reason. The
 server then holds no spool, sends no registration, and reports the reason through
@@ -150,9 +185,9 @@ one hand table `Scripts/mcp-messagebox.py:ACCEPTED`:
 
 | Function | Params | What it does |
 |---|---|---|
-| `info` | none | this session's name and host, hub state (`registered`, `reachable`, `tokenDead`, `lastError`), the age of the last poll and the local unread count `Scripts/mcp-messagebox.py:info` |
-| `list` | none | live sessions by name, host, last-seen stamp and `self`, every row validated `Scripts/mcp-messagebox.py:fn_list` |
-| `send` | `to`, `text` | message one session by its name from `list` `Scripts/mcp-messagebox.py:fn_send` |
+| `info` | none | this session's name, project and host, hub state (`registered`, `reachable`, `tokenDead`, `legacy`, `stopped`, `lastError`), the age of the last poll and the local unread count. After the legacy latch `project` reads `''`, since the hub holds none for this session `Scripts/mcp-messagebox.py:info` |
+| `list` | none | live sessions by address (`name`, or `name:project`), host, last-seen stamp and `self`, every row validated, a row's `project` `''` or the name grammar `Scripts/mcp-messagebox.py:fn_list` |
+| `send` | `to`, `text` | message one session by its address from `list`, `name[:project]`, with `@host` only to pin a host `Scripts/mcp-messagebox.py:fn_send` |
 | `reply` | `msg_id`, `text` | answer a message this session holds. The hub routes the reply by the replied message's sender, never by a name. Then mark it read `Scripts/mcp-messagebox.py:fn_reply` |
 | `ack` | `msg_id` | mark a held message read `Scripts/mcp-messagebox.py:fn_ack` |
 | `status` | `msg_ids` | the delivery state of messages this session sent, bounded by `Scripts/mcp-messagebox.py:STATUS_MAX_IDS` `Scripts/mcp-messagebox.py:fn_status` |
@@ -173,8 +208,12 @@ accepted key, which then shows up as the required key's absence (`text is
 required`) `Scripts/mcp-messagebox.py:handle_messagebox_call`
 `Scripts/mcp-messagebox.py:_is_schema_empty`. Types are checked, never coerced
 `Scripts/mcp-messagebox.py:_check_members`. A `msg_id` must match the `ms_` id
-grammar `Scripts/mcp-messagebox.py:_check_msg_id`, and `to` must match the name
-grammar `Scripts/mcp-messagebox.py:_check_to`.
+grammar `Scripts/mcp-messagebox.py:_check_msg_id`, and `to` must be an address,
+`name[:project][@host]` with each part in the name grammar
+`Scripts/mcp-messagebox.py:_check_to` `Scripts/mcp-messagebox.py:_TO_RE`. A
+`to` carrying `:project` is refused `unsupported_address` before any hub call
+when the registered hub did not list the `project` feature (an older hub)
+`Scripts/mcp-messagebox.py:send`.
 
 **Text is refused, never rewritten.** `send` and `reply` text is normalised
 (CRLF to LF, then NFC) and then must pass the character rule and the size limits
@@ -195,7 +234,10 @@ Every refusal is a tool result with `isError` and an `error.code`
 `internal` with the exception type only, because the message could carry a path
 or message text `tests/test_handler_crash.py:FLEET`. Hub failures map to fixed
 codes: `token_dead`, `not_found`, `hub_busy`, `hub_refused`, `token_refused`,
-`hub_unreachable` and `hub_error` `Scripts/mcp-messagebox.py:_tool_error`. A
+`hub_unreachable` and `hub_error` `Scripts/mcp-messagebox.py:_tool_error`; a
+session in a terminal state refuses every hub-bound call with `name_taken` or
+`superseded` `Scripts/mcp-messagebox.py:_require_active` (see "Identity
+refusals and the terminal states" below). A
 `send` 404 is ambiguous at the hub: it can mean no such target or an unknown
 caller. The server resolves it from its own registration state into
 `not_registered`, `sender_gone` (for a reply) or `no_such_peer`
@@ -236,6 +278,12 @@ Every hub call is one JSON `POST` built by one method
   `hub_error`, never a partial result.
 - **Fixed error phrases.** A `HubError` message never carries the token, a header
   or a body `Scripts/mcp-messagebox.py:HubError`.
+- **Identity refusals arrive in a header.** On a 409 the client reads
+  `X-Peer-Refusal` and keeps it only when it is one of the closed set
+  `name-taken` / `superseded` `Scripts/mcp-messagebox.py:PEER_REFUSALS`; any
+  other value counts as no header and is never repeated
+  `Scripts/mcp-messagebox.py:_peer_refusal`. A 409 without it (a cap) stays a
+  plain `hub_refused`.
 - **TLS** is whatever `urllib` does for an `https` URL, which is the stdlib's
   default certificate verification. The client adds no TLS policy of its own.
   Plain `http` is accepted for any host (see [Declared, not gated](#declared-not-gated)).
@@ -245,15 +293,32 @@ Every hub call is one JSON `POST` built by one method
 After activation a daemon thread runs one register-or-poll cycle per interval,
 with jitter `Scripts/mcp-messagebox.py:_cycle`:
 
-- **Register** sends an `instanceKey`, the requested name (`CLAUDE_LOOP_ENTITY`,
-  else the basename of the owner's cwd, reduced to the name grammar) and the host. The hub assigns the
+- **Register** sends an `instanceKey`, the requested name (`MESSAGEBOX_NAME`,
+  else `CLAUDE_LOOP_ENTITY`, else the basename of the owner's cwd, reduced to the
+  name grammar), the host and, on the process's first attempt, the `project`
+  `Scripts/mcp-messagebox.py:_register_once`. The hub assigns the
   final name and the poll interval. The server clamps that interval between
   `Scripts/mcp-messagebox.py:POLL_MIN_MS` and `Scripts/mcp-messagebox.py:POLL_MAX_MS`
   and writes `owner.json` into the spool `Scripts/mcp-messagebox.py:_register`.
-  An MCP restart inside the same Claude Code session reuses the `instanceKey`
-  recorded there, so the session keeps its peer address
-  `Scripts/mcp-messagebox.py:_reuse_instance_key`. A register 404 means the key
-  is bound to another token, so the server draws a fresh key for the next attempt.
+  **The `instanceKey` is fresh at every process start and never read back from
+  `owner.json`**: an MCP restart is a new process, and an R-0074 hub (as the
+  stub models it) lets it take over its own (name, project) row of the same
+  token (same peer id, queue kept) rather than match an old key. A register 404 means the key is bound to
+  another token, so the server draws a fresh key for the next attempt
+  `Scripts/mcp-messagebox.py:Messagebox`.
+- **The protocol probe and the legacy latch.** An old hub (before R-0074) takes
+  exactly `{instanceKey, name, host}`, so a register carrying `project` is a 400.
+  On that 400 the server retries once without `project` and latches **legacy**
+  for the life of the process: no project, no features, no key on poll, send or
+  bye. Any register 400 latches it, not only an old hub's (review F1, suppressed)
+  `Scripts/mcp-messagebox.py:_register`.
+- **Keyed mode.** A register answer may list `features`, each
+  `[a-z0-9-]{1,32}`, at most 32 `Scripts/mcp-messagebox.py:_FEATURE_RE`; a
+  malformed list is `bad_response`. When it holds `superseded` the process is
+  keyed and puts its `instanceKey` in every poll, send and bye body, and only
+  there `Scripts/mcp-messagebox.py:_KEYED_ROUTES`; `list` and `status` never
+  carry one, because the hub keeps them strict. The register answer's
+  `project` is validated and then not used (review F10).
 - **Poll** carries the pending acks, bounded per poll, and receives at most
   `Scripts/mcp-messagebox.py:POLL_MAX_MESSAGES` messages. Each is validated
   `Scripts/mcp-messagebox.py:_valid_inbound`. A malformed one is acked `rejected`
@@ -282,11 +347,44 @@ with jitter `Scripts/mcp-messagebox.py:_cycle`:
   429 or 503 honours `Retry-After` up to `Scripts/mcp-messagebox.py:RETRY_AFTER_MAX_S`.
   Anything else backs off exponentially up to
   `Scripts/mcp-messagebox.py:BACKOFF_MAX_S`, which stays under the hub's stale
-  window `Scripts/mcp-messagebox.py:_on_error`.
+  window `Scripts/mcp-messagebox.py:_on_error`. A register 409 without
+  `name-taken` backs off like any other refusal.
+
+**Identity refusals and the terminal states.** Two 409 refusals stop a session
+for good: polling ends at the next cycle, nothing re-registers, shutdown sends
+no `bye`, one warning line goes to stderr and `info` reports the state under
+`hub.stopped` `Scripts/mcp-messagebox.py:_enter_terminal`
+`Scripts/mcp-messagebox.py:_cycle`:
+
+- **`name_taken`** — a register answered `409` with `X-Peer-Refusal:
+  name-taken`: another session holds this `name:project` at the hub. No retry and
+  no rename; set `MESSAGEBOX_NAME` or `MESSAGEBOX_PROJECT`, or stop the other
+  session, then restart `Scripts/mcp-messagebox.py:_register_once`.
+- **`superseded`** — a newer process of this session took the address over.
+  It is terminal **only in keyed mode and only on poll, send or bye**, the routes
+  that carry the key; on `list`, `status`, register, or in a process without the
+  key, the header is a plain refusal (review F3, fixed)
+  `Scripts/mcp-messagebox.py:_superseded`.
+
+The terminal entry is taken under the server lock, and `_register` re-checks it
+under the same lock before it records anything, so a register that loses the
+race to a terminal state sets nothing and writes no `owner.json` (review F4)
+`Scripts/mcp-messagebox.py:_register`. The tool texts and the stderr reason are
+fixed and repeat nothing the hub sent beyond the closed code
+`Scripts/mcp-messagebox.py:_TERMINAL_TEXT`.
+
+**Rollout: do not mix old and new sessions.** An R-0074 hub answers
+`409 name-taken` to a register whose address is held by a **live legacy
+(unkeyed) row of the same token** (the stub models this rule). A session still
+running the pre-R-0074 server is such a row, so a new server started beside it
+for the same address stops in `name_taken`. Restart the old-messagebox sessions
+once the new daemon is deployed instead of running both side by side. This is
+the hub's rule, recorded in ai-soul's runbook, not something this repo gates.
 
 **Shutdown** happens on stdin EOF or SIGTERM. Both take the same path: stop the
 poller, then send a best-effort `bye` that names the `.json` files that never
-reached the session (at most `Scripts/mcp-messagebox.py:BYE_MAX_IDS`). Nothing is
+reached the session (at most `Scripts/mcp-messagebox.py:BYE_MAX_IDS`), with the
+`instanceKey` in keyed mode, and none at all from a terminal state. Nothing is
 removed `Scripts/mcp-messagebox.py:shutdown`. Then `os._exit(0)`, because a
 handler thread must not hold the process open after the client is gone
 `Scripts/mcp-messagebox.py:_shutdown`.
@@ -303,11 +401,16 @@ canonical source holds that contract once `Scripts/_mcp_spool.py`:
   bounded by a cap `Scripts/_mcp_spool.py:_read_regular`;
 - what a private directory is: a real directory of the user with no group or
   other bit `Scripts/_mcp_spool.py:_private_dir_problem`;
-- the grammar of a name or host, a message id, a peer id and an instance key;
+- the grammar of a name or host, a sender's project (`''` or the name grammar),
+  a message id, a peer id and an instance key;
 - the text rule;
 - the record check, `Scripts/_mcp_spool.py:_valid_message`. The server uses it
   non-strict (a hub message may carry keys it does not know). The hook uses it
-  strict: exactly the contract's keys, in the record and in `from`;
+  strict: exactly the contract's keys, in the record and in `from`, where `from`
+  is `{name, host}` or, since R-0074, `{name, project, host}` with a project of
+  `''` or the name grammar (checked inline on `_NAME_RE`, since `_valid_name`'s
+  1-64 would refuse the empty project). Both keep `project` when they rebuild
+  `from`;
 - a strict JSON parser for those files: no duplicate key, no NaN or infinity, no
   over-long integer literal, no trailing data `Scripts/_mcp_spool.py:_parse_strict`.
 
@@ -333,7 +436,7 @@ and is named by hand in `Scripts/amalgamate.py:DECLARED_HOSTS`. It runs as
 | File | Written by | Meaning |
 |---|---|---|
 | `mcp.lock` | server | held under `flock` for the server's life. A second server for the same session is refused `Scripts/mcp-messagebox.py:_open_spool` |
-| `owner.json` | server, after the first register | `instanceKey`, `ccPid`, `ccStart`, `peerId`. The hook delivers only while it names the hook's own pid and start `Scripts/messagebox-hook.py:owner_json_names` |
+| `owner.json` | server, after every successful register, atomically and under the server lock | `instanceKey`, `ccPid`, `ccStart`, `peerId` and `features` (the register answer's list, `[]` when legacy). The hook delivers only while it names the hook's own pid and start `Scripts/messagebox-hook.py:owner_json_names`. The server never reads the key back; ai-soul's live-session mod reads `instanceKey` and `features` from it `Scripts/mcp-messagebox.py:_register` |
 | `<msgId>.seen` | server | the receive claim (empty) |
 | `<msgId>.json` | server | a received, undelivered message |
 | `<msgId>.delivered` | hook (rename) | handed to the model |
@@ -395,11 +498,15 @@ fixed rewake message directly before it. Each message is framed with a fresh
 per-wake nonce from `secrets.token_hex` `Scripts/messagebox-hook.py:frame_block`:
 
 ```
-<<peer-message nonce=N msg_id=ms_... from=NAME@HOST reply_to=ms_...>>
+<<peer-message nonce=N msg_id=ms_... from=NAME:PROJECT@HOST reply_to=ms_...>>
 ```
 
-The closing line is `<<end-peer-message nonce=N>>`. `NAME` and `HOST` have
-already passed the name grammar, so they cannot carry a space or `>>`. The text
+The closing line is `<<end-peer-message nonce=N>>`. `from` is
+`NAME:PROJECT@HOST`, or `NAME@HOST` when the sender's project is empty or absent
+(an old hub sends none). It is the sender's address as the hub states it, an
+unverified label (review F8). `NAME`, `PROJECT` and `HOST` have
+already passed the name grammar, so they cannot carry a space or `>>`, and the
+`:` is the hook's own. The text
 is neutralised in one pass: every `<<peer-message` and `<<end-peer-message`
 gains a space after `<<`. Only spaces are inserted, so no marker the wake did not
 write can survive, and a second pass changes nothing
@@ -455,6 +562,9 @@ Two suites, both written red first. Their case counts are written once, in
   - shutdown and sweep;
   - handler crash;
   - concurrency and cancel `tests/test_messagebox.py:_run_l`;
+  - group N, R-0074: the old-daemon 400 probe and the legacy latch, the keyed
+    protocol (the key on poll, send and bye only), `name:project` addressing,
+    takeover, `superseded` and `name-taken` `tests/test_messagebox.py:_run_n`;
   - and group S, the stub hub itself: controls that a stub which refused or
     accepted everything could not pass `tests/test_messagebox.py:_run_s`.
 - **`messagebox_hook`** runs the hook as a real `python3 -I` subprocess against
@@ -468,12 +578,22 @@ Two suites, both written red first. Their case counts are written once, in
   - the claim race between threads and processes;
   - the static rows (no network import, no `print`, no bare `json.loads`, runs
     under a hostile `PYTHONPATH`);
-  - one end-to-end run with the real server and the stub hub, in which the hub
-    sees `enqueued` `tests/test_messagebox_hook.py:_run_h`.
+  - the `from=NAME:PROJECT@HOST` header, and `NAME@HOST` for an empty or absent
+    project (C11);
+  - end-to-end runs with the real server and the stub hub, old and new daemon:
+    the hub sees `enqueued`, and a peer with a project reaches the model as
+    `other:Soul@elsewhere` (H2) `tests/test_messagebox_hook.py:_run_h`.
 
 **What the stub hub models** `tests/_stub_messagebox_hub.py:StubHub`. It is
 in-memory, on `127.0.0.1:0`, and implements the six `POST` routes `register`,
-`poll`, `list`, `send`, `status` and `bye`:
+`poll`, `list`, `send`, `status` and `bye`, as two daemons: the default is the
+old one, whose register refuses a body carrying `project` with the 400 the
+client probes for (recorded as a probe and left out of the counts unless
+asked); `StubHub(new=True)` is the R-0074 daemon, with `(token, name, project)`
+identity, takeover of a same-token row unless it is a live keyless one, the
+`name-taken` and `superseded` 409s with `X-Peer-Refusal`, `features: ["project",
+"superseded"]`, `project` in `from`, list rows and the send answer, and `to`
+as `name[:project][@host]`. Both share:
 
 - the bearer check first (401), then a strict body (400), then the logic (404 for
   an unknown peer, a foreign token or an unknown target);
@@ -528,6 +648,17 @@ hosts. How a new server joins those tables is [[adding-an-mcp-server]].
 - **Schema keys of another function are dropped, not refused** (see
   [The tool](#the-tool)). The fleet rule says an unknown key is refused. Here it is
   refused only when it is in no function's schema.
+- **The derived project trusts any ancestor `.git`.** The toplevel walk takes the
+  first `.git` directory or file above the cwd with no ownership check, so
+  another local user who can plant one in a shared ancestor sets a session's
+  project `Scripts/mcp-messagebox.py:_find_toplevel` (review F9, unverified
+  over the verify budget, as are F10-F14).
+- **Any register 400 latches legacy**, not only an old hub's, and keyed mode is
+  not a security boundary: a hub can drop keying by omitting `superseded` from
+  its features (review F1, suppressed).
+- **The real hub's identity rules are not gated here.** Takeover,
+  `name-taken` for a live legacy row and the reserved names are modelled by the
+  stub; the agreement with ai-soul is by contract, not by test.
 
 ## Related
 
@@ -537,6 +668,9 @@ hosts. How a new server joins those tables is [[adding-an-mcp-server]].
 - [[hooks]]: the repo's own Claude Code hooks. The messagebox hook lives in
   `Scripts/`, not in `ClaudeCode/hooks/`, and is registered in the user's
   settings.
+- [[pack]]: the board client whose member and project follow this server's
+  `MESSAGEBOX_NAME` / `MESSAGEBOX_PROJECT`.
+  [[security-review-20261204-073002]]: the R-0074 code-mode review.
 - [[0024-pure-python-39-and-the-stdlib]]: why all three files are stdlib-only.
   [[0012-the-transport-tier-diverged]]: why the cancel arm is hand-written per
   server.

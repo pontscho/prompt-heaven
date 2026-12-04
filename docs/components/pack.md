@@ -11,10 +11,11 @@ sources:
   - tests/test_pack.py
   - tests/_stub_pack_hub.py
 verified:
-  commit: 0555d6b
-  date: 2026-11-26
+  commit: 5857bcf
+  date: 2026-12-04
 links:
   - skills
+  - security-review-20261204-073002
   - scripts
   - tests
   - hooks
@@ -100,20 +101,46 @@ answer cap, strict JSON, a 15 s timeout, and fixed error phrases
 `ClaudeCode/skills/pack/scripts/pack.py:_retry_after_delay`.
 
 **The member** is, first match wins: `--member`, pack.json `member`,
-`CLAUDE_LOOP_ENTITY` when it matches `[a-z0-9-]{1,64}`, the working directory's
-basename reduced to the messagebox's name grammar
-`ClaudeCode/skills/pack/scripts/pack.py:resolve_member`. `Scripts/claude-loop.sh
---entity NAME` exports the entity, so a squad session's member name is its peer
-name. The board resolves the name to one of the calling token's live peers named
+`MESSAGEBOX_NAME` (the messagebox's own name, R-0074; set and off the member
+grammar, `[A-Za-z0-9._-]{1,64}` with a letter or digit, it is a refusal, exit 2,
+as the messagebox refuses to start), `CLAUDE_LOOP_ENTITY` when it matches
+`[a-z0-9-]{1,64}`, the working directory's basename reduced to the messagebox's
+name grammar `ClaudeCode/skills/pack/scripts/pack.py:resolve_member`.
+`Scripts/claude-loop.sh --entity NAME` exports the entity, so a squad session's
+member name is its peer name. The board resolves the name to one of the calling token's live peers named
 `NAME` or `NAME-<n>`, so a session restarted after a crash (registered as
 `NAME-2` while the dead peer is still live) keeps its member.
 
-**The project** is `--project`, else the git toplevel's basename lowercased and
+**The project** depends on the command (R-0074):
+
+- **`claim`, `assign`, `plan-ready`, `impl-ready`, `ack` and `propose`** (the
+  identity commands) take `--project`, else `MESSAGEBOX_PROJECT`, else the
+  repository's project `ClaudeCode/skills/pack/scripts/pack.py:resolve_project`
+  `ClaudeCode/skills/pack/scripts/pack.py:_project_of_args`, so the member is
+  matched against the session's messagebox peer `(name, project)`.
+- **`sync` and `apply`** ("the repo decides") take `--project`, else the
+  repository's project, never `MESSAGEBOX_PROJECT`; a set `MESSAGEBOX_PROJECT`
+  whose lower-cased value differs from that project is a refusal naming both
+  (exit 2) `ClaudeCode/skills/pack/scripts/pack.py:repository_project`. This
+  keeps a stale or session-wide variable from uploading repo Y under project X
+  or passing apply's "this repository is the squad's project" check (review F5).
+- **`pull`** sends no project.
+
+`MESSAGEBOX_PROJECT` is judged raw before it is lower-cased: ASCII only and
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`, so U+212A KELVIN SIGN cannot lower to `k` and
+pass; set but empty is a refusal of its own, so pack never quietly falls back to
+the derived project for a session the messagebox registered with an empty one
+(review F6) `ClaudeCode/skills/pack/scripts/pack.py:messagebox_project`. The
+board compares projects case-insensitively, so the value is sent lower-cased.
+
+The repository's project is the git toplevel's basename lowercased and
 mapped to `[a-z0-9][a-z0-9._-]{0,63}`
 `ClaudeCode/skills/pack/scripts/pack.py:project_of`. The toplevel is found
 without spawning git: a walk up from the working directory's realpath to the
 first `.git` that `lstat` shows as a directory or a regular file; a symlinked
 `.git` does not count `ClaudeCode/skills/pack/scripts/pack.py:find_toplevel`.
+The messagebox derives its project by the same rule, so with neither variable
+set a session's peer project and its board project agree ([[mcp-messagebox]]).
 
 ## sync
 
@@ -281,7 +308,10 @@ Two suites, case counts in `tests/run.py:SUITES` ([[tests]]):
 - **`pack_cli`** runs `main()` in-process against `tests/_stub_pack_hub.py` on
   loopback, in a temp sandbox, with a fake export and a recorded sleep
   `tests/test_pack.py`: the exact sync body, paths, the digest rules, retries and
-  `Retry-After`, exit codes, pack.json and token refusals, member precedence, the
+  `Retry-After`, exit codes, pack.json and token refusals, member precedence
+  (`MESSAGEBOX_NAME` included), the project precedence with `MESSAGEBOX_PROJECT`
+  and its refusals (set but empty, off the grammar, a KELVIN SIGN), sync and
+  apply refusing a `MESSAGEBOX_PROJECT` that differs from the repository's, the
   fence, the propose bodies, refusals and answers, an `add` applied twice
   leaving one item (live and archived origin), and the token in no output.
 
@@ -308,4 +338,5 @@ routes and per-route fault injection `tests/_stub_pack_hub.py:StubPackHub`.
 ## Related
 
 - [[skills]]: where the skill sits. [[mcp-messagebox]]: the peer whose name is
-  the member. [[roadmap]]: the single-writer rule `apply` respects.
+  the member and whose project the identity commands follow.
+  [[security-review-20261204-073002]]: the R-0074 code-mode review (F5, F6). [[roadmap]]: the single-writer rule `apply` respects.
