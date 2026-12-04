@@ -43,7 +43,10 @@ Groups:
   J  shutdown and sweep -- bye with the remaining ids, SIGTERM, dead siblings
   K  handler crash -- layer D and layer W, in-process
   L  concurrency -- a slow hub call does not block the read loop; a cancel
-  S  the stub hub itself
+  N  R-0074 -- (name, project) identity: the old-daemon 400 probe and the
+     legacy latch, the keyed protocol (instanceKey on poll/send/bye only),
+     name:project addressing, takeover, superseded and name-taken
+  S  the stub hub itself, old daemon (default) and new (StubHub(new=True))
 """
 
 import hashlib
@@ -75,6 +78,7 @@ NAME = "messagebox"
 SERVER = os.environ.get("PH_TEST_MESSAGEBOX_SERVER") or H.repo_path("Scripts", "mcp-messagebox.py")
 TOOL = "messagebox_call"
 LOGGER = "mcp-messagebox"
+PACK = H.repo_path("ClaudeCode", "skills", "pack", "scripts", "pack.py")
 
 GRP_A = "A. protocol and envelope"
 GRP_B = "B. the text rule"
@@ -88,6 +92,7 @@ GRP_I = "I. spool hygiene"
 GRP_J = "J. shutdown and sweep"
 GRP_K = "K. handler crash"
 GRP_L = "L. concurrency"
+GRP_N = "N. R-0074 identity and the daemon protocol"
 GRP_S = "S. the stub hub"
 
 RPC_TIMEOUT = 20.0
@@ -304,7 +309,7 @@ class World:
     """One scenario: sessions dir, spool root, token file, stub hub."""
 
     def __init__(self, fx, label, entrypoint="cli", cwd="/work/proj", session=True,
-                 poll_ms=100):
+                 poll_ms=100, new=False):
         _require_server()
         fx.worlds.append(self)
         self.dir = tempfile.mkdtemp(prefix=label + "-", dir=fx.base)
@@ -313,7 +318,8 @@ class World:
         os.mkdir(self.sessions)
         os.mkdir(self.root, 0o700)
         os.chmod(self.root, 0o700)
-        self.hub = SH.StubHub().start()
+        # new=True: the R-0074 daemon; the default is the old one (the stub's)
+        self.hub = SH.StubHub(new=new).start()
         self.token = self.hub.token
         self.token_path = _write(os.path.join(self.dir, "token"), self.token + "\n")
         self.pid = os.getpid()
@@ -329,6 +335,7 @@ class World:
     def env(self, **over):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith("MESSAGEBOX_") and k != "CLAUDE_LOOP_ENTITY"}
+        # MESSAGEBOX_NAME / MESSAGEBOX_PROJECT start unset (the prefix above)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env.update(MESSAGEBOX_HUB=self.hub.url, MESSAGEBOX_TOKEN_FILE=self.token_path,
                    MESSAGEBOX_SESSIONS_DIR=self.sessions, MESSAGEBOX_ROOT=self.root,
@@ -349,8 +356,8 @@ class World:
         make_session(self.sessions, proc.pid, entrypoint, cwd, started_ms)
         return proc.pid, started_ms // 1000
 
-    def other(self, name="other", host="elsewhere"):
-        return Peer(self.hub, name, host)
+    def other(self, name="other", host="elsewhere", project=None):
+        return Peer(self.hub, name, host, project=project)
 
     def cleanup(self):
         for client in self.clients:
@@ -386,23 +393,34 @@ def api(hub, route, body=None, token="default", raw=None, headers=None):
 class Peer:
     """A hand-driven peer on the stub (the 'other session')."""
 
-    def __init__(self, hub, name="other", host="elsewhere", token="default"):
+    def __init__(self, hub, name="other", host="elsewhere", token="default", project=None,
+                 key=None):
+        """`project` given: a new-protocol (keyed) register, whose later calls
+        carry the instanceKey."""
         self.hub, self.token = hub, token
-        self.key = secrets.token_urlsafe(16)
-        self.status, ans, _ = api(hub, "register", {"instanceKey": self.key, "name": name,
-                                                    "host": host}, token)
+        self.key = key or secrets.token_urlsafe(16)
+        self.keyed = project is not None
+        body = {"instanceKey": self.key, "name": name, "host": host}
+        if project is not None:
+            body["project"] = project
+        self.status, ans, self.headers = api(hub, "register", body, token)
         self.peer_id = (ans or {}).get("peerId")
         self.name = (ans or {}).get("name")
 
+    def _keyed(self, body):
+        if self.keyed:
+            body["instanceKey"] = self.key
+        return body
+
     def poll(self, acks=None):
-        body = {"peerId": self.peer_id}
+        body = self._keyed({"peerId": self.peer_id})
         if acks:
             body["acks"] = acks
         return api(self.hub, "poll", body, self.token)[1]
 
     def send(self, to, text, reply_to=None):
         """A message to `to`; with `reply_to` a reply routed by identity (no `to`)."""
-        body = {"peerId": self.peer_id, "text": text}
+        body = self._keyed({"peerId": self.peer_id, "text": text})
         if reply_to:
             body["replyTo"] = reply_to
         else:
@@ -438,8 +456,11 @@ def registered(world, client=None, n=1):
 
 
 def inbound(msg_id, seq=1, name="other", host="elsewhere", text="hi", reply_to=None,
-            sent=1700000000000):
-    return {"msgId": msg_id, "seq": seq, "from": {"name": name, "host": host},
+            sent=1700000000000, project=None):
+    sender = {"name": name, "host": host}
+    if project is not None:
+        sender = {"name": name, "project": project, "host": host}
+    return {"msgId": msg_id, "seq": seq, "from": sender,
             "text": text, "replyTo": reply_to, "sentAt": sent}
 
 
@@ -946,6 +967,12 @@ def _run_d(suite, fx):
         data = c.info()
         if not data["active"] or data["inactiveReason"] is not None:
             problems.append("info: %r" % (data,))
+        # R-0074 C-1: the first register carries `project` ('' outside a git
+        # tree); the OLD daemon (this stub's default) refuses it, and the retry
+        # is the legacy body
+        first = w.hub.bodies("register", probes=True)[0]
+        if sorted(first) != ["host", "instanceKey", "name", "project"] or first.get("project") != "":
+            problems.append("first register body %r" % (first,))
         body = w.hub.bodies("register")[0]
         if sorted(body) != ["host", "instanceKey", "name"]:
             problems.append("register keys %r" % sorted(body))
@@ -1070,8 +1097,10 @@ def _run_d(suite, fx):
         if not os.path.isdir(w.spool()):
             return ["no spool at %s" % os.path.basename(w.spool())], ()
         owner = read_json(os.path.join(w.spool(), "owner.json"))
-        if sorted(owner) != ["ccPid", "ccStart", "instanceKey", "peerId"]:
+        if sorted(owner) != ["ccPid", "ccStart", "features", "instanceKey", "peerId"]:
             problems.append("owner.json keys %r" % sorted(owner))
+        if owner.get("features") != []:
+            problems.append("owner.json features %r against the old daemon, want []" % (owner.get("features"),))
         if owner.get("ccPid") != w.pid or owner.get("ccStart") != START_S:
             problems.append("owner.json identity %r" % (owner,))
         if owner.get("instanceKey") != w.hub.bodies("register")[0]["instanceKey"]:
@@ -1171,6 +1200,122 @@ def _run_d(suite, fx):
            entity_name("d15", {"CLAUDE_LOOP_ENTITY": "Foo Bar"}, "proj"))
     _guard(suite, GRP_D, "D16 no CLAUDE_LOOP_ENTITY: the register name is the cwd basename",
            entity_name("d16", {"CLAUDE_LOOP_ENTITY": None}, "proj"))
+
+    def mb_name():
+        problems = []
+        for label, over, want in (("over the entity", {"MESSAGEBOX_NAME": "Mb.Name_1",
+                                                       "CLAUDE_LOOP_ENTITY": "pack-x"}, "Mb.Name_1"),
+                                  ("over the cwd", {"MESSAGEBOX_NAME": "solo"}, "solo")):
+            w = World(fx, "d17", new=True)
+            c = w.server(**over)
+            if not registered(w, c):
+                problems.append("%s: did not register (%r)" % (label, c.stderr_text()[-200:]))
+                continue
+            body = w.hub.bodies("register")[0]
+            if body.get("name") != want:
+                problems.append("%s: register name %r, want %r" % (label, body.get("name"), want))
+            if c.info()["name"] != want:
+                problems.append("%s: info name %r" % (label, c.info()["name"]))
+        return problems, ()
+    _guard(suite, GRP_D, "D17 MESSAGEBOX_NAME is the register name, over CLAUDE_LOOP_ENTITY and the cwd", mb_name)
+
+    def bad_explicit():
+        problems = []
+        for label, over, word in (("name with a space", {"MESSAGEBOX_NAME": "bad name"}, "MESSAGEBOX_NAME"),
+                                  ("name of 65", {"MESSAGEBOX_NAME": "n" * 65}, "MESSAGEBOX_NAME"),
+                                  # pack's _MEMBER_RE lookahead: a letter or digit somewhere
+                                  ("name '...'", {"MESSAGEBOX_NAME": "..."}, "MESSAGEBOX_NAME"),
+                                  ("name '---'", {"MESSAGEBOX_NAME": "---"}, "MESSAGEBOX_NAME"),
+                                  ("name '._-'", {"MESSAGEBOX_NAME": "._-"}, "MESSAGEBOX_NAME"),
+                                  ("project with a slash", {"MESSAGEBOX_PROJECT": "a/b"}, "MESSAGEBOX_PROJECT"),
+                                  ("project of 65", {"MESSAGEBOX_PROJECT": "p" * 65}, "MESSAGEBOX_PROJECT")):
+            w = World(fx, "d18", new=True)
+            c = w.server(**over)
+            data = c.info()
+            time.sleep(0.3)
+            if data["active"] or word not in (data["inactiveReason"] or ""):
+                problems.append("%s: %r" % (label, data))
+            if w.hub.count("register", probes=True) or os.path.exists(w.spool()):
+                problems.append("%s: registered or spooled" % label)
+        return problems, ()
+    _guard(suite, GRP_D, "D18 an explicit MESSAGEBOX_NAME / MESSAGEBOX_PROJECT off the grammar fails closed", bad_explicit)
+
+    def mb_project():
+        problems = []
+        for label, over, want in (("given", {"MESSAGEBOX_PROJECT": "Ai-Soul.x"}, "Ai-Soul.x"),
+                                  ("given empty", {"MESSAGEBOX_PROJECT": ""}, ""),
+                                  ("not given, no git", {}, "")):
+            w = World(fx, "d19", new=True)
+            c = w.server(**over)
+            if not registered(w, c):
+                problems.append("%s: did not register" % label)
+                continue
+            body = w.hub.bodies("register")[0]
+            if body.get("project") != want:
+                problems.append("%s: register project %r, want %r" % (label, body.get("project"), want))
+            if c.info().get("project") != want:
+                problems.append("%s: info project %r" % (label, c.info().get("project")))
+        return problems, ()
+    _guard(suite, GRP_D, "D19 MESSAGEBOX_PROJECT is the register project (empty is explicit); none and no git is ''", mb_project)
+
+    def derived_project():
+        problems, detail = [], []
+        for label, build, want in (
+                ("a .git directory", lambda base: os.mkdir(os.path.join(base, ".git")), "my-repo-"),
+                ("a .git file (worktree)", lambda base: _write(os.path.join(base, ".git"), "gitdir: /x\n"), "my-repo-"),
+                ("a symlinked .git", lambda base: os.symlink(os.path.dirname(base), os.path.join(base, ".git")), None)):
+            w = World(fx, "d20", session=False, new=True)
+            base = os.path.join(w.dir, "My Repo!")
+            os.makedirs(os.path.join(base, "sub", "deeper"))
+            build(base)
+            make_session(w.sessions, w.pid, cwd=os.path.join(base, "sub", "deeper"))
+            c = w.server()
+            if not registered(w, c):
+                problems.append("%s: did not register" % label)
+                continue
+            got = w.hub.bodies("register")[0].get("project")
+            detail.append("%s -> %r" % (label, got))
+            if want is not None and got != want:
+                problems.append("%s: project %r, want %r" % (label, got, want))
+            if want is None and got == "my-repo-":
+                problems.append("%s: a symlinked .git was followed" % label)
+        return problems, detail
+    _guard(suite, GRP_D, "D20 the project is derived from the git toplevel above the session cwd, with no git spawned", derived_project)
+
+    def pack_parity():
+        mod = _mod()
+        pack = H.load_module_from_path("messagebox_pack_parity", PACK)
+        problems = []
+        for top in ("/x/Repo", "/x/My Repo!", "/x/a.b-c_d", "/x/" + "A" * 80, "/x/..hidden",
+                    "/x/" + chr(0x00DC) + "ber", "/x/prompt-heaven/", "/x/---", "/x/" + chr(0x00E9)):
+            try:
+                want = pack.project_of(top)
+            except SystemExit:
+                want = ""
+            got = mod._project_of(top)
+            if got != want:
+                problems.append("%r: %r, pack says %r" % (top, got, want))
+        return problems, ()
+    _guard(suite, GRP_D, "D21 _project_of is pack.py's project_of (an empty result where pack would die)", pack_parity)
+
+    def identity_refusals():
+        mod = _mod()
+        problems = []
+        for name, project, host, refused in (("hub", "", "h", True), ("HUB", "", "h", True),
+                                             ("hub", "x", "h", False), ("n", "", "ai-soul", True),
+                                             ("n", "p", "AI-Soul", True), ("n", "", "Device", True),
+                                             ("n", "", "h", False), ("hubx", "", "h", False)):
+            why = mod._identity_problem(name, project, host)
+            if refused != (why is not None):
+                problems.append("%r/%r/%r: %r" % (name, project, host, why))
+        w = World(fx, "d22", new=True)
+        c = w.server(MESSAGEBOX_NAME="hub")
+        data = c.info()
+        time.sleep(0.3)
+        if data["active"] or w.hub.count("register", probes=True):
+            problems.append("name hub with no project activated: %r" % (data,))
+        return problems, ()
+    _guard(suite, GRP_D, "D22 refused before any register: name hub with an empty project, host ai-soul or device", identity_refusals)
 
 
 # ---------------------------------------------------------------------------
@@ -1501,44 +1646,32 @@ def _run_e(suite, fx):
         wait_for(lambda: w.hub.count("register") >= 2)
         problems = []
         keys = [b["instanceKey"] for b in w.hub.bodies("register")]
-        if len(keys) < 2 or keys[0] != keys[1] or keys[0] != first["instanceKey"]:
-            problems.append("instanceKey not reused after a restart: %r" % (keys,))
+        if len(keys) < 2 or keys[0] == keys[1] or keys[1] == first["instanceKey"]:
+            problems.append("the restart reused the instanceKey (C-2: a fresh key per process): %r" % (keys,))
         wait_for(lambda: c2.info()["hub"]["registered"])
         if len([p for p in w.hub.peers.values() if not p["gone"]]) != 1:
-            problems.append("the restart made a second live peer")
-        if read_json(os.path.join(w.spool(), "owner.json"))["peerId"] != first["peerId"]:
-            problems.append("the restarted server did not get the same peer back")
+            problems.append("the restart left two live peers")
         return problems, ()
-    _guard(suite, GRP_E, "E11 an MCP restart in one session reuses the instanceKey (same peer)", keep_address)
+    _guard(suite, GRP_E, "E11 an MCP restart in one session draws a FRESH instanceKey (C-2)", keep_address)
 
     def fresh_key_cases():
         problems = []
         good = "k" * 22
-        cases = [("another ccStart", lambda w: {"instanceKey": good, "ccPid": w.pid, "ccStart": START_S + 1, "peerId": "x"}),
-                 ("another ccPid", lambda w: {"instanceKey": good, "ccPid": w.pid + 1, "ccStart": START_S, "peerId": "x"}),
-                 ("bad key grammar", lambda w: {"instanceKey": "short!", "ccPid": w.pid, "ccStart": START_S, "peerId": "x"}),
-                 ("key not a string", lambda w: {"instanceKey": 7, "ccPid": w.pid, "ccStart": START_S, "peerId": "x"}),
-                 ("ccPid a bool", lambda w: {"instanceKey": good, "ccPid": True, "ccStart": START_S, "peerId": "x"})]
+        cases = [("the same ccPid+ccStart", lambda w: {"instanceKey": good, "ccPid": w.pid, "ccStart": START_S, "peerId": "x"}),
+                 ("the same, with features", lambda w: {"instanceKey": good, "ccPid": w.pid, "ccStart": START_S, "peerId": "x",
+                                                        "features": ["project", "superseded"]}),
+                 ("another ccStart", lambda w: {"instanceKey": good, "ccPid": w.pid, "ccStart": START_S + 1, "peerId": "x"})]
         for label, build in cases:
             w = World(fx, "e12")
             os.mkdir(w.spool(), 0o700)
             os.chmod(w.spool(), 0o700)
             _write(os.path.join(w.spool(), "owner.json"), json.dumps(build(w)))
             w.server()
-            wait_for(lambda: w.hub.count("register") >= 1)
-            if w.hub.bodies("register")[0]["instanceKey"] == good:
+            wait_for(lambda: w.hub.count("register", probes=True) >= 1)
+            if w.hub.bodies("register", probes=True)[0]["instanceKey"] == good:
                 problems.append("%s: the key was reused" % label)
-        w = World(fx, "e12b")
-        os.mkdir(w.spool(), 0o700)
-        os.chmod(w.spool(), 0o700)
-        _write(os.path.join(w.spool(), "owner.json"),
-               json.dumps({"instanceKey": good, "ccPid": w.pid, "ccStart": START_S, "peerId": "x"}))
-        w.server()
-        wait_for(lambda: w.hub.count("register") >= 1)
-        if w.hub.bodies("register")[0]["instanceKey"] != good:
-            problems.append("control: a matching owner.json was not reused")
         return problems, ()
-    _guard(suite, GRP_E, "E12 owner.json is reused only for the same ccPid+ccStart and a valid key", fresh_key_cases)
+    _guard(suite, GRP_E, "E12 a key in owner.json is never reused by a new process, whatever names it", fresh_key_cases)
 
     def reply_by_identity():
         w = World(fx, "e13")
@@ -1749,6 +1882,360 @@ def _run_e(suite, fx):
             problems.append("the hub saw %r" % (sent,))
         return problems, ()
     _guard(suite, GRP_E, "E20 a summary param on send is accepted and never reaches the hub", summary_dropped)
+
+
+# ---------------------------------------------------------------------------
+# N. R-0074: peer identity = (name, project), the daemon probe, takeover,
+#    superseded and name-taken
+# ---------------------------------------------------------------------------
+
+def _owner(world):
+    path = os.path.join(world.spool(), "owner.json")
+    wait_for(lambda: os.path.exists(path))
+    return read_json(path)
+
+
+def _run_n(suite, fx):
+    def legacy_fallback():
+        w = World(fx, "n1")
+        c = w.server()
+        other = w.other()
+        problems = []
+        if not registered(w, c):
+            return ["did not register against the old daemon"], ["stderr %r" % c.stderr_text()[-300:]]
+        # the server's own registers (the hand-driven `other` registers too)
+        probes = w.hub.probes()
+        bodies = [b for b in w.hub.bodies("register") if b.get("name") == "proj"]
+        if len(probes) != 1 or "project" not in probes[0]:
+            problems.append("probes %r" % (probes,))
+        if not bodies or "project" in bodies[0] or bodies[0]["instanceKey"] != probes[0]["instanceKey"]:
+            problems.append("the retry %r after the probe %r" % (bodies, probes))
+        wait_for(lambda: w.hub.count("poll") >= 3)
+        if any("instanceKey" in b for b in w.hub.bodies("poll")):
+            problems.append("a poll carried the instanceKey on the old daemon")
+        if c.info()["hub"].get("legacy") is not True:
+            problems.append("info hub.legacy %r" % (c.info()["hub"].get("legacy"),))
+        if _owner(w).get("features") != []:
+            problems.append("owner.json features %r" % (_owner(w).get("features"),))
+        sends = w.hub.count("send")
+        is_error, text, d = c.call("send", {"to": "other:proj", "text": "x"})
+        if is_error is not True or _err_code(d) != "unsupported_address" or w.hub.count("send") != sends:
+            problems.append("a name:project address on the old daemon: %r %r %r" % (is_error, _err_code(d), text[:120]))
+        is_error, _t, d = c.call("send", {"to": "other", "text": "x"})
+        if is_error or "instanceKey" in w.hub.bodies("send")[-1]:
+            problems.append("a plain send on the old daemon: %r %r" % (is_error, w.hub.bodies("send")[-1:]))
+        w.hub.forget_peer(_owner(w)["peerId"])
+        if not wait_for(lambda: len([b for b in w.hub.bodies("register") if b.get("name") == "proj"]) >= 2):
+            problems.append("no re-register after the 404")
+        elif len(w.hub.probes()) != 1 or any("project" in b for b in w.hub.bodies("register")):
+            problems.append("a later re-register probed again: %r" % (w.hub.bodies("register", probes=True),))
+        del other
+        c.close()
+        if any("instanceKey" in b for b in w.hub.bodies("bye")):
+            problems.append("bye carried the instanceKey on the old daemon")
+        return problems, ()
+    _guard(suite, GRP_N, "N1 the old daemon: one 400 probe, the legacy body after it for the process, no key on poll/send/bye, name:project refused", legacy_fallback)
+
+    def keyed_mode():
+        w = World(fx, "n2", new=True)
+        c = w.server(MESSAGEBOX_PROJECT="p1")
+        other = w.other(project="")
+        problems = []
+        if not registered(w, c):
+            return ["did not register against the new daemon"], ["stderr %r" % c.stderr_text()[-300:]]
+        body = [b for b in w.hub.bodies("register") if b.get("name") == "proj"][0]
+        key = body.get("instanceKey")
+        if w.hub.probes() or body.get("project") != "p1":
+            problems.append("register body %r" % (body,))
+        owner = _owner(w)
+        if owner.get("features") != ["project", "superseded"] or owner.get("instanceKey") != key:
+            problems.append("owner.json %r" % (owner,))
+        wait_for(lambda: w.hub.count("poll") >= 3)
+        if not all(b.get("instanceKey") == key for b in w.hub.bodies("poll")):
+            problems.append("a poll without the key: %r" % (w.hub.bodies("poll")[:3],))
+        is_error, _t, d = c.call("send", {"to": "other", "text": "x"})
+        if is_error or w.hub.bodies("send")[-1].get("instanceKey") != key:
+            problems.append("send: %r %r" % (is_error, w.hub.bodies("send")[-1:]))
+        for fn, params in (("list", {}), ("status", {"msg_ids": [MSG_A]})):
+            is_error, text, _d = c.call(fn, params)
+            if is_error:
+                problems.append("%s failed (an instanceKey leaked into it?): %r" % (fn, text[:120]))
+        if any("instanceKey" in b for b in w.hub.bodies("list") + w.hub.bodies("status")):
+            problems.append("list/status carried the instanceKey")
+        data = c.info()
+        if data["hub"].get("legacy") is not False or data.get("project") != "p1":
+            problems.append("info %r" % (data,))
+        is_error, text, _d = c.call()
+        if "proj:p1@" not in text:
+            problems.append("status line does not show name:project@host: %r" % text[:200])
+        del other
+        c.close()
+        byes = w.hub.bodies("bye")
+        if len(byes) != 1 or byes[0].get("instanceKey") != key:
+            problems.append("bye bodies %r" % (byes,))
+        return problems, ()
+    _guard(suite, GRP_N, "N2 the new daemon: project in the register, features in owner.json, the key on poll/send/bye and never on list/status", keyed_mode)
+
+    def addressing():
+        w = World(fx, "n3", new=True)
+        c = w.server()
+        other = w.other(project="x")
+        problems = []
+        if not registered(w, c):
+            return ["did not register"], ()
+        is_error, _t, d = c.call("list")
+        names = sorted(p["name"] for p in (d or {}).get("peers", []))
+        if is_error or names != ["other:x", "proj"]:
+            problems.append("list addresses %r" % (names,))
+        for to, code in (("other:x", None), ("other:x@elsewhere", None), ("other", "no_such_peer"),
+                         ("other:x@nowhere", "no_such_peer"), ("other:", "invalid_params"),
+                         ("a:b:c", "invalid_params"), ("other@", "invalid_params")):
+            is_error, text, d = c.call("send", {"to": to, "text": "x"})
+            if code is None and (is_error or d.get("to") != "other:x"):
+                problems.append("send to %r: %r %r" % (to, is_error, text[:120]))
+            if code is not None and (is_error is not True or _err_code(d) != code):
+                problems.append("send to %r: %r %r" % (to, is_error, _err_code(d)))
+        me = c.info()["name"]
+        mid = other.send(me, "from a project")[1]["msgId"]
+        if not wait_for(lambda: os.path.exists(spool_json_path(w, mid))):
+            return problems + ["the message never reached the spool"], ()
+        sender = read_json(spool_json_path(w, mid)).get("from")
+        if sender != {"name": "other", "project": "x", "host": "elsewhere"}:
+            problems.append("spool from %r" % (sender,))
+        return problems, ()
+    _guard(suite, GRP_N, "N3 name:project addressing: list and send show it, `to` takes name[:project][@host], from.project is spooled", addressing)
+
+    def takeover():
+        w = World(fx, "n4", new=True)
+        c1 = w.server()
+        problems = []
+        if not registered(w, c1):
+            return ["did not register"], ()
+        first = _owner(w)
+        c1.kill()                                   # no bye: the row stays live
+        other = w.other(project="")
+        mid = other.send("proj", "queued for the session")[1]["msgId"]
+        c2 = w.server()
+        mine = lambda: [b for b in w.hub.bodies("register") if b.get("host") != "elsewhere"]
+        if not wait_for(lambda: len(mine()) >= 2 and c2.info()["hub"]["registered"]):
+            return ["the restart did not register: %r" % (c2.info(),)], ()
+        keys = [b["instanceKey"] for b in mine()]
+        if keys[0] == keys[1]:
+            problems.append("the restart reused the key")
+        wait_for(lambda: _owner(w)["peerId"] == first["peerId"] and _owner(w)["instanceKey"] == keys[1])
+        if _owner(w)["peerId"] != first["peerId"]:
+            problems.append("takeover gave another peerId")
+        if not wait_for(lambda: os.path.exists(spool_json_path(w, mid))):
+            problems.append("the queued message did not arrive after the takeover")
+        if c2.info()["name"] != "proj":
+            problems.append("takeover renamed the session: %r" % c2.info()["name"])
+        return problems, ()
+    _guard(suite, GRP_N, "N4 C-6: a restart (new key, no bye) takes the row over: same peerId, the queue kept", takeover)
+
+    def superseded_poll():
+        w = World(fx, "n5", new=True)
+        c = w.server()
+        problems = []
+        if not registered(w, c):
+            return ["did not register"], ()
+        newer = Peer(w.hub, "proj", "h2", project="")     # a newer process of this session
+        if newer.status != 200 or newer.peer_id != _owner(w)["peerId"]:
+            return ["the stub did not take the row over: %r" % (newer.status,)], ()
+        if not wait_for(lambda: 409 in w.hub.statuses("poll")):
+            return ["no superseded poll seen"], ()
+        if not wait_for(lambda: c.info()["hub"].get("stopped") == "superseded"):
+            problems.append("info %r" % (c.info()["hub"],))
+        polls = w.hub.count("poll")
+        time.sleep(0.6)
+        if w.hub.count("poll") != polls:
+            problems.append("polling went on after superseded (%d -> %d)" % (polls, w.hub.count("poll")))
+        if len([b for b in w.hub.bodies("register") if b.get("host") != "h2"]) != 1:
+            problems.append("re-registered after superseded")
+        if c.info()["hub"]["registered"] is not False:
+            problems.append("info still says registered")
+        sends = w.hub.count("send")
+        is_error, text, d = c.call("send", {"to": "x", "text": "y"})
+        if is_error is not True or _err_code(d) != "superseded" or w.hub.count("send") != sends:
+            problems.append("send after superseded: %r %r" % (is_error, _err_code(d)))
+        c.close()
+        if w.hub.count("bye"):
+            problems.append("bye was sent after superseded")
+        if c.stderr_text().count("superseded") != 1:
+            problems.append("stderr lines naming superseded: %d" % c.stderr_text().count("superseded"))
+        return problems, ()
+    _guard(suite, GRP_N, "N5 C-5: a poll 409 superseded stops polling for good: no re-register, no send, no bye, one stderr line", superseded_poll)
+
+    def superseded_send():
+        w = World(fx, "n6", new=True)          # keyed: only then is superseded terminal (F3)
+        c = w.server()
+        w.other(project="")
+        problems = []
+        if not registered(w, c):
+            return ["did not register"], ()
+        w.hub.fault("send", "status", status=409, refusal="superseded")
+        is_error, text, d = c.call("send", {"to": "other", "text": "x"})
+        if is_error is not True or _err_code(d) != "superseded":
+            problems.append("send: %r %r %r" % (is_error, _err_code(d), text[:120]))
+        polls = w.hub.count("poll")
+        time.sleep(0.6)
+        if w.hub.count("poll") > polls + 1:
+            problems.append("polling went on after a superseded send")
+        if c.info()["hub"].get("stopped") != "superseded":
+            problems.append("info %r" % (c.info()["hub"],))
+        c.close()
+        if w.hub.count("bye"):
+            problems.append("bye was sent after superseded")
+        return problems, ()
+    _guard(suite, GRP_N, "N6 C-5: a send 409 superseded is a superseded ToolError and stops the session", superseded_send)
+
+    def name_taken():
+        problems = []
+        w = World(fx, "n7")
+        w.hub.fault("register", "status", status=409, refusal="name-taken", count=1000)
+        c = w.server()
+        if not wait_for(lambda: w.hub.count("register") >= 1):
+            return ["no register attempt"], ()
+        time.sleep(0.8)
+        if w.hub.count("register", probes=True) != 1:
+            problems.append("a name-taken register was retried: %d attempts" % w.hub.count("register", probes=True))
+        hub = c.info()["hub"]
+        if hub.get("stopped") != "name_taken" or hub["registered"] is not False:
+            problems.append("info %r" % (hub,))
+        is_error, _t, d = c.call("send", {"to": "x", "text": "y"})
+        if is_error is not True or _err_code(d) != "name_taken":
+            problems.append("send after name-taken: %r %r" % (is_error, _err_code(d)))
+        c.close()
+        if w.hub.count("poll") or w.hub.count("bye"):
+            problems.append("polled or said bye after name-taken")
+        # the real thing: another token holds the live address on the new daemon
+        w2 = World(fx, "n7b", new=True)
+        foreign = "aisc1_" + "f" * 30
+        w2.hub.add_token(foreign)
+        holder = Peer(w2.hub, "proj", "far", token=foreign, project="")
+        c2 = w2.server()
+        if holder.status != 200 or not wait_for(lambda: c2.info()["hub"].get("stopped") == "name_taken"):
+            problems.append("new daemon, another token: %r" % (c2.info()["hub"],))
+        if w2.hub.statuses("register")[-1:] != [409]:
+            problems.append("register statuses %r" % (w2.hub.statuses("register"),))
+        return problems, ()
+    _guard(suite, GRP_N, "N7 C-4: a register 409 name-taken is terminal: no retry, no rename, no poll, no bye", name_taken)
+
+    def refusal_header_closed():
+        mod = _mod()
+        problems = []
+        for value, want in (("name-taken", "name-taken"), ("superseded", "superseded"),
+                            ("Superseded", None), ("other", None), ("", None), (None, None),
+                            ("superseded\r\nX: y", None)):
+            headers = {} if value is None else {"X-Peer-Refusal": value}
+            err = mod.HubClient._status_error(409, headers)
+            if getattr(err, "refusal", "missing") != want:
+                problems.append("%r -> %r" % (value, getattr(err, "refusal", "missing")))
+            if value and value not in ("name-taken", "superseded") and value in err.message:
+                problems.append("%r echoed in the message" % value)
+        err = mod.HubClient._status_error(400, {"X-Peer-Refusal": "superseded"})
+        if err.refusal is not None:
+            problems.append("a refusal read off a 400")
+        return problems, ()
+    _guard(suite, GRP_N, "N8 X-Peer-Refusal is read off a 409 only, from the closed set, never echoed", refusal_header_closed)
+
+    def superseded_elsewhere():
+        problems = []
+        # keyed, but on routes that never carry the key: a plain refusal
+        w = World(fx, "n9", new=True)
+        c = w.server()
+        w.other(project="")
+        if not registered(w, c):
+            return ["did not register"], ()
+        for fn, params in (("list", {}), ("status", {"msg_ids": [MSG_A]})):
+            w.hub.fault(fn, "status", status=409, refusal="superseded")
+            is_error, text, d = c.call(fn, params)
+            if is_error is not True or _err_code(d) != "hub_refused":
+                problems.append("keyed %s: %r %r" % (fn, is_error, _err_code(d)))
+            if c.info()["hub"].get("stopped") is not None:
+                problems.append("keyed %s: superseded made the session terminal" % fn)
+        polls = w.hub.count("poll")
+        if not wait_for(lambda: w.hub.count("poll") > polls + 1):
+            problems.append("keyed: polling stopped after a list/status refusal")
+        # unkeyed (old daemon): a poll 409 superseded is ordinary backoff
+        w2 = World(fx, "n9b")
+        c2 = w2.server()
+        if not registered(w2, c2):
+            return problems + ["legacy: did not register"], ()
+        w2.hub.fault("poll", "status", status=409, refusal="superseded")
+        if not wait_for(lambda: 409 in w2.hub.statuses("poll")):
+            problems.append("legacy: the fault was not served")
+        polls = w2.hub.count("poll")
+        if not wait_for(lambda: w2.hub.count("poll") > polls + 1):
+            problems.append("legacy: polling stopped after a superseded poll")
+        if c2.info()["hub"].get("stopped") is not None:
+            problems.append("legacy: superseded on poll was terminal")
+        is_error, _t, d = c2.call("send", {"to": "proj", "text": "x"})
+        if _err_code(d) == "superseded":
+            problems.append("legacy: send refused as superseded")
+        # a register 409 superseded is backoff too, never terminal
+        w3 = World(fx, "n9c")
+        w3.hub.fault("register", "status", status=409, refusal="superseded", count=2)
+        c3 = w3.server()
+        if not wait_for(lambda: c3.info()["hub"]["registered"], 15):
+            problems.append("register: never registered after two superseded 409s: %r" % (c3.info()["hub"],))
+        return problems, ()
+    _guard(suite, GRP_N, "N9 F3: superseded is terminal only on a keyed poll/send/bye; list, status, register and unkeyed polls are not", superseded_elsewhere)
+
+    def legacy_shows_no_project():
+        w = World(fx, "n10")
+        c = w.server(MESSAGEBOX_PROJECT="p1")
+        problems = []
+        if not registered(w, c):
+            return ["did not register"], ()
+        data = c.info()
+        if data["hub"].get("legacy") is not True or data.get("project"):
+            problems.append("info after the legacy latch: %r" % (data,))
+        is_error, text, _d = c.call()
+        if ":p1" in text or "Active as proj@" not in text:
+            problems.append("status line %r" % text[:200])
+        is_error, text, _d = c.call("info")
+        if "p1" in text:
+            problems.append("info text shows the project %r" % text[:200])
+        return problems, ()
+    _guard(suite, GRP_N, "N10 after the legacy latch info and the status line show the bare name, no project", legacy_shows_no_project)
+
+    def terminal_wins_the_register_race():
+        mod = _mod()
+        problems = []
+        work = tempfile.mkdtemp(prefix="n11-", dir=fx.base)
+        os.chmod(work, 0o700)
+        box = mod.Messagebox(mod.config_from_env({}))
+        box.owner = mod.Owner(os.getpid(), START_S, "cli", "/work/proj")
+        box.base_name, box.host, box.project = "proj", "h", ""
+        box.spool_fd = os.open(work, os.O_RDONLY)
+        box.need_register = True
+        box.last_error = "before"
+
+        class RacingHub:
+            """The register answer arrives just after a send saw superseded."""
+            def post(self, route, body, timeout):
+                box.terminal = "superseded"
+                return {"peerId": "pe_" + "A" * 22, "name": "proj", "pollMs": 3000,
+                        "staleMs": 90000, "project": "", "features": ["project", "superseded"]}
+        box.hub = RacingHub()
+        try:
+            try:
+                box._register()
+            except mod.HubError:
+                pass                            # a refusal is fine; the state is what is judged
+            except Exception as exc:            # noqa: BLE001 -- reported
+                problems.append("raised %s" % type(exc).__name__)
+            if box.keyed or box.features or box.need_register is not True:
+                problems.append("state rewritten after terminal: keyed %r features %r need_register %r"
+                                % (box.keyed, box.features, box.need_register))
+            if box.last_error != "before" or box.peer_id is not None:
+                problems.append("last_error %r peer_id %r" % (box.last_error, box.peer_id))
+            if os.path.exists(os.path.join(work, "owner.json")):
+                problems.append("owner.json was written after terminal")
+        finally:
+            os.close(box.spool_fd)
+        return problems, ()
+    _guard(suite, GRP_N, "N11 F4: a register answer that lands after the terminal state changes nothing and writes no owner.json", terminal_wins_the_register_race)
 
 
 # ---------------------------------------------------------------------------
@@ -2176,7 +2663,22 @@ def _run_h(suite, fx):
         for label, body in (("bad peerId", {"peerId": "pe_x", "name": "n", "pollMs": 3000}),
                             ("name outside the grammar", {"peerId": "pe_" + "A" * 22, "name": "a b",
                                                           "pollMs": 3000}),
-                            ("pollMs a string", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": "3000"})):
+                            ("pollMs a string", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": "3000"}),
+                            ("features not a list", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                                     "features": "superseded"}),
+                            ("features holding a number", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                                           "features": ["project", 1]}),
+                            ("project outside the grammar", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                                             "project": "a b", "features": []}),
+                            # F7: each feature on [a-z0-9-]{1,32}
+                            ("a feature with an uppercase letter", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                                                    "features": ["project", "Superseded"]}),
+                            ("a feature with a control character", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                                                    "features": ["super\x01seded"]}),
+                            ("an empty feature", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                                  "features": [""]}),
+                            ("33 features", {"peerId": "pe_" + "A" * 22, "name": "n", "pollMs": 3000,
+                                             "features": ["f%d" % i for i in range(33)]})):
             w = World(fx, "h3")
             w.hub.fault("register", "raw", count=1000, body=json.dumps(body).encode())
             c = w.server()
@@ -2879,6 +3381,82 @@ def _run_s(suite, fx):
         return problems, ()
     _guard(suite, GRP_S, "S8 the stub: status is the sender's only; expiry; list shape", with_hub(status_rules))
 
+    def legacy_probe(hub):
+        problems = []
+        body = {"instanceKey": "k" * 22, "name": "n", "host": "h", "project": ""}
+        status, ans, headers = api(hub, "register", body)
+        if status != 400 or "X-Peer-Refusal" in headers or (ans or {}).get("features") is not None:
+            problems.append("the old daemon answered a project body %r %r" % (status, ans))
+        if hub.count("register") != 0 or hub.count("register", probes=True) != 1 or len(hub.probes()) != 1:
+            problems.append("the probe is not set apart: %d / %d" % (hub.count("register"),
+                                                                     hub.count("register", probes=True)))
+        status, ans, _h = api(hub, "register", {"instanceKey": "k" * 22, "name": "n", "host": "h"})
+        if status != 200 or "features" in ans or "project" in ans or hub.count("register") != 1:
+            problems.append("the legacy body: %r %r" % (status, ans))
+        hub.fault("register", "status", status=409, refusal="name-taken")
+        status, _a, headers = api(hub, "register", {"instanceKey": "q" * 22, "name": "n", "host": "h"})
+        if status != 409 or headers.get("X-Peer-Refusal") != "name-taken":
+            problems.append("the refusal option of the status fault: %r %r" % (status, headers))
+        return problems, ()
+    _guard(suite, GRP_S, "S9 the stub, old daemon (default): a project body is a 400 recorded as a probe; the status fault's refusal", with_hub(legacy_probe))
+
+    def new_daemon():
+        hub = SH.StubHub(new=True).start()
+        problems = []
+        try:
+            foreign = "aisc1_" + "f" * 30
+            hub.add_token(foreign)
+            a = Peer(hub, "Proj", "h1", project="Soul")
+            status, ans, _h = api(hub, "register", {"instanceKey": a.key, "name": "Proj", "host": "h1",
+                                                    "project": "Soul"})
+            if ans.get("features") != ["project", "superseded"] or ans.get("project") != "Soul":
+                problems.append("register answer %r" % (ans,))
+            b = Peer(hub, "proj", "h2", project="soul")                       # the same session, restarted
+            if b.status != 200 or b.peer_id != a.peer_id or b.name != "proj" and b.name != "Proj":
+                problems.append("takeover: %r %r" % (b.status, b.peer_id == a.peer_id))
+            status, ans, headers = api(hub, "poll", {"peerId": a.peer_id, "instanceKey": a.key})
+            if status != 409 or headers.get("X-Peer-Refusal") != "superseded" or ans != {"error": "conflict"}:
+                problems.append("the old key was not superseded: %r %r" % (status, headers.get("X-Peer-Refusal")))
+            if api(hub, "poll", {"peerId": b.peer_id})[0] != 409:
+                problems.append("a keyless poll on a keyed row was not 409")
+            if api(hub, "poll", {"peerId": b.peer_id, "instanceKey": b.key})[0] != 200:
+                problems.append("the new key was refused")
+            c = Peer(hub, "proj", "h3", token=foreign, project="soul")
+            if c.status != 409 or c.headers.get("X-Peer-Refusal") != "name-taken":
+                problems.append("another token's live address: %r %r" % (c.status, c.headers))
+            d = Peer(hub, "proj", "h4", project="")                           # another project: free
+            if d.status != 200 or d.peer_id == b.peer_id:
+                problems.append("an empty project is another address: %r" % (d.status,))
+            legacy = Peer(hub, "old", "h5")
+            e = Peer(hub, "old", "h6", project="")
+            if e.status != 409 or e.headers.get("X-Peer-Refusal") != "name-taken":
+                problems.append("a live legacy row was taken over: %r" % (e.status,))
+            if api(hub, "list", {"peerId": b.peer_id, "instanceKey": b.key})[0] != 400:
+                problems.append("list took an instanceKey")
+            rows = api(hub, "list", {"peerId": b.peer_id})[1]["peers"]
+            # a takeover rewrites the key and the host only: the stored spelling stays
+            if sorted((r["name"], r["project"]) for r in rows) != [("Proj", "Soul"), ("old", ""), ("proj", "")]:
+                problems.append("list rows %r" % (rows,))
+            status, ans, _h = b.send("proj@h4", "to d")
+            if status != 200 or ans["to"] != {"name": "proj", "project": "", "host": "h4"}:
+                problems.append("send to a bare name: %r %r" % (status, ans))
+            if b.send("proj@elsewhere", "x")[0] != 404 or d.send("proj:soul:x", "x")[0] != 400:
+                problems.append("a wrong host or a bad address was not refused")
+            got = d.poll()["messages"]
+            if [m["from"] for m in got] != [{"name": "Proj", "project": "Soul", "host": "h2"}]:
+                problems.append("from %r" % ([m["from"] for m in got],))
+            if api(hub, "bye", {"peerId": b.peer_id, "instanceKey": "z" * 22})[0] != 409:
+                problems.append("a bye with a wrong key was not 409")
+            api(hub, "bye", {"peerId": b.peer_id, "instanceKey": b.key})
+            f = Peer(hub, "proj", "h7", project="soul")
+            if f.status != 200 or f.peer_id == b.peer_id:
+                problems.append("a gone row was taken over: %r" % (f.status,))
+            del legacy
+        finally:
+            hub.stop()
+        return problems, ()
+    _guard(suite, GRP_S, "S10 the stub, new daemon: features, takeover, name-taken, superseded, strict list, name[:project][@host]", new_daemon)
+
 
 # ---------------------------------------------------------------------------
 # driver
@@ -2890,7 +3468,7 @@ def run(opts=None):
     fx = Fixtures(keep=opts.keep)
     try:
         for step in (_run_a, _run_b, _run_c, _run_d, _run_e, _run_f, _run_g, _run_h, _run_i,
-                     _run_j, _run_k, _run_l, _run_s):
+                     _run_j, _run_k, _run_l, _run_n, _run_s):
             step(suite, fx)
     finally:
         fx.cleanup()

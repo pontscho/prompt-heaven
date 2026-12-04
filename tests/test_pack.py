@@ -221,7 +221,8 @@ def load_mutant(ctx, label, old, new):
 # Running pack.py in-process
 # ---------------------------------------------------------------------------
 
-_ENV_KEYS = ("PACK_TEST_NOW", "PACK_TEST_NO_SLEEP", "CLAUDE_LOOP_ENTITY", "PACK_ROADMAP_PY")
+_ENV_KEYS = ("PACK_TEST_NOW", "PACK_TEST_NO_SLEEP", "CLAUDE_LOOP_ENTITY", "PACK_ROADMAP_PY",
+             "MESSAGEBOX_NAME", "MESSAGEBOX_PROJECT")
 
 
 @contextlib.contextmanager
@@ -240,10 +241,10 @@ def scoped_env(values):
                 os.environ[key] = value
 
 
-def pack(ctx, argv, cwd, now=NOW, entity=None, export=EXPORT, mod=None, roadmap=None):
+def pack(ctx, argv, cwd, now=NOW, entity=None, export=EXPORT, mod=None, roadmap=None, env=None):
     """main(argv) with cwd `cwd`: a Run. `_roadmap` answers `export` (or is
     the callable `roadmap`, e.g. a FakeRoadmap), `_sleep` records its delay
-    and never waits."""
+    and never waits. `env` adds environment values (of _ENV_KEYS)."""
     mod = mod or ctx.mod
     sleeps, calls = [], []
 
@@ -260,6 +261,7 @@ def pack(ctx, argv, cwd, now=NOW, entity=None, export=EXPORT, mod=None, roadmap=
     values = {"PACK_TEST_NOW": str(now)}
     if entity is not None:
         values["CLAUDE_LOOP_ENTITY"] = entity
+    values.update(env or {})
     out, err = io.StringIO(), io.StringIO()
     here = os.getcwd()
     try:
@@ -819,6 +821,79 @@ def group_config(suite, ctx):
     probs += problem_if(r.rc != 2, "an off-grammar --member accepted: %r" % r)
     suite.record(GE, "member-precedence", probs, detail=detail)
 
+    # R-0074 R7: the messagebox's own name (MESSAGEBOX_NAME) sits between
+    # pack.json and CLAUDE_LOOP_ENTITY, so a session's member stays its peer name
+    probs, detail = [], []
+    for label, argv_member, cfg_member, mb_name, want in (
+            ("flag over it", "flag-m", None, "Mb.Name", "flag-m"),
+            ("config over it", None, "cfg-m", "Mb.Name", "cfg-m"),
+            ("over the entity", None, None, "Mb.Name", "Mb.Name"),
+            ("over the cwd", None, None, "solo_1", "solo_1")):
+        hub.reset()
+        kw = {"member": argv_member} if argv_member is not None else {}
+        r = sync(ctx, ctx.config(member=cfg_member), weird, "--plans-only", "--force", entity="loop-a",
+                 env={"MESSAGEBOX_NAME": mb_name}, **kw)
+        body = last_body(ctx)
+        got = body["member"] if body else None
+        detail.append("%s -> %r" % (label, got))
+        probs += problem_if(r.rc != 0 or got != want, "%s: member %r (want %r) %r" % (label, got, want, r))
+    for bad in ("bad name", "n" * 65, "..."):
+        hub.reset()
+        r = sync(ctx, ctx.config(), weird, "--plans-only", "--force", env={"MESSAGEBOX_NAME": bad})
+        probs += problem_if(r.rc != 2 or "MESSAGEBOX_NAME" not in r.err or hub.count(),
+                            "an off-grammar MESSAGEBOX_NAME %r: %r" % (bad, r))
+    suite.record(GE, "member-messagebox-name", probs, detail=detail)
+
+    # R-0074 R7: for the identity commands (claim here; update / propose
+    # alike) MESSAGEBOX_PROJECT is the project after --project, before the git
+    # toplevel (C-8). Set but empty, or not ASCII, is a refusal (F6).
+    probs, detail = [], []
+    for label, argv, mb_project, want in (
+            ("over the toplevel", [], "Soul.X", "soul.x"),
+            ("--project over it", ["--project", "flagproj"], "Soul.X", "flagproj"),
+            ("unset: the toplevel", [], None, "weird-repo-x")):
+        hub.reset()
+        env = {} if mb_project is None else {"MESSAGEBOX_PROJECT": mb_project}
+        r = pack(ctx, ["--config", ctx.config(), "--member", "m"] + argv + ["claim", "R-0001"], weird, env=env)
+        bodies = hub.bodies("claim")
+        got = bodies[-1].get("project") if bodies else None
+        detail.append("%s -> %r" % (label, got))
+        probs += problem_if(r.rc != 0 or got != want, "%s: project %r (want %r) %r" % (label, got, want, r))
+    for label, bad, word in (("a space", "a b", "MESSAGEBOX_PROJECT"), ("65 characters", "p" * 65, "MESSAGEBOX_PROJECT"),
+                             ("a leading dash", "-lead", "MESSAGEBOX_PROJECT"), ("a leading dot", ".x", "MESSAGEBOX_PROJECT"),
+                             ("empty", "", "messagebox project is empty"),
+                             ("a KELVIN SIGN that lowers to k", chr(0x212A) + "elvin", "MESSAGEBOX_PROJECT")):
+        hub.reset()
+        r = pack(ctx, ["--config", ctx.config(), "--member", "m", "claim", "R-0001"], weird,
+                 env={"MESSAGEBOX_PROJECT": bad})
+        probs += problem_if(r.rc != 2 or word not in r.err or hub.count(),
+                            "MESSAGEBOX_PROJECT %s: %r" % (label, r))
+    suite.record(GE, "project-messagebox-project", probs, detail=detail)
+
+    # F5: sync takes the project from the repository (or --project), never from
+    # MESSAGEBOX_PROJECT; a set MESSAGEBOX_PROJECT that differs is a refusal
+    probs, detail = [], []
+    for label, argv, mb_project, want in (
+            ("matching, other case", [], "Weird-Repo-X", "weird-repo-x"),
+            ("matching --project", ["--project", "flagproj"], "FlagProj", "flagproj"),
+            ("unset", [], None, "weird-repo-x")):
+        hub.reset()
+        env = {} if mb_project is None else {"MESSAGEBOX_PROJECT": mb_project}
+        r = pack(ctx, ["--config", ctx.config(), "--member", "m"] + argv + ["sync", "--plans-only", "--force"],
+                 weird, env=env)
+        body = last_body(ctx)
+        got = body["project"] if body else None
+        detail.append("%s -> %r" % (label, got))
+        probs += problem_if(r.rc != 0 or got != want, "%s: project %r (want %r) %r" % (label, got, want, r))
+    for label, argv, mb_project in (("the toplevel", [], "Soul.X"), ("--project", ["--project", "flagproj"], "weird-repo-x")):
+        hub.reset()
+        r = pack(ctx, ["--config", ctx.config(), "--member", "m"] + argv + ["sync", "--plans-only", "--force"],
+                 weird, env={"MESSAGEBOX_PROJECT": mb_project})
+        used = "flagproj" if argv else "weird-repo-x"
+        probs += problem_if(r.rc != 2 or mb_project.lower() not in r.err or used not in r.err or hub.count(),
+                            "sync with a mismatching MESSAGEBOX_PROJECT (%s): %r" % (label, r))
+    suite.record(GE, "sync-messagebox-project-must-match", probs, detail=detail)
+
     with open(MESSAGEBOX, encoding="utf-8") as fh:
         mb_source = fh.read()
     with open(TARGET, encoding="utf-8") as fh:
@@ -1362,6 +1437,21 @@ def group_apply(suite, ctx):
     r = pack(ctx, ["--config", ctx.apply_cfg, "--member", "m", "apply"], ctx.apply_top, roadmap=FakeRoadmap(APPLY_ITEMS))
     probs = problem_if(r.rc != 0 or r.out != "apply: no queued events\n" or hub.count("update") != 0, "run %r" % r)
     suite.record(GJ, "apply-nothing-queued", probs)
+
+    # F5: apply's project is the repository's; a set MESSAGEBOX_PROJECT that differs
+    # is a refusal before any request, a matching one (any case) runs
+    hub.reset()
+    hub.pull_state = pull_state(name="m", project="applyrepo")
+    r = pack(ctx, ["--config", ctx.apply_cfg, "--member", "m", "apply"], ctx.apply_top,
+             roadmap=FakeRoadmap(APPLY_ITEMS), env={"MESSAGEBOX_PROJECT": "otherrepo"})
+    probs = problem_if(r.rc != 2 or "otherrepo" not in r.err or "applyrepo" not in r.err or r.out
+                       or hub.count() or r.roadmap_calls, "mismatch %r (%d requests)" % (r, hub.count()))
+    hub.reset()
+    hub.pull_state = pull_state(name="m", project="applyrepo")
+    r = pack(ctx, ["--config", ctx.apply_cfg, "--member", "m", "apply"], ctx.apply_top,
+             roadmap=FakeRoadmap(APPLY_ITEMS), env={"MESSAGEBOX_PROJECT": "ApplyRepo"})
+    probs += problem_if(r.rc != 0 or r.out != "apply: no queued events\n", "match %r" % r)
+    suite.record(GJ, "apply-messagebox-project-must-match", probs)
 
     # An `add` event (a proposed task queued for the own squad): applied once, and a
     # second apply of the same still-queued event (its ack lost) adds no twin.

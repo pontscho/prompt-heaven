@@ -605,8 +605,11 @@ SUITES = [
      "validate -> apply -> ack with one --commit per close, with three "
      "more mutations that must go red, an add applied twice leaving one "
      "item (live and archived origin), and (Milestone C) the propose "
-     "member / squad / task bodies, local refusals and exits",
-     76),
+     "member / squad / task bodies, local refusals and exits, and "
+     "MESSAGEBOX_NAME / MESSAGEBOX_PROJECT in the member and project "
+     "precedence, with sync and apply refusing a MESSAGEBOX_PROJECT that "
+     "differs from the repository's",
+     80),
     ("generated_region", run_generated_region,
      "generated regions match their canonical source, and the source named on "
      "a region's BEGIN line is the one its names resolve against; the "
@@ -1197,8 +1200,10 @@ SUITES = [
      "status, no redirect followed and the token never in any output, "
      "backoff and Retry-After, hostile hub payloads rejected without a spool "
      "write, spool hygiene and the second-server flock, bye on EOF and "
-     "SIGTERM, the start-up sweep, the handler crash layers, and the stub "
-     "hub's own state machine", 174),
+     "SIGTERM, the start-up sweep, the handler crash layers, R-0074's "
+     "(name, project) identity with the old-daemon probe, takeover, "
+     "superseded and name-taken, and the stub hub's own state machine in "
+     "both daemon modes", 193),
     # TYPED: a fixed case table, written RED first (every row failed on the
     # missing hook). The hook is a stdlib script, not an MCP server, so no
     # fleet roster sees it.
@@ -1210,8 +1215,8 @@ SUITES = [
      "stderr frame and the .delivered rename, seq order, the 10-message and "
      "16 KiB caps with the always-first rule, every failing file rejected and "
      "never injected, the idempotent fence transform, the claim race, no "
-     "network import, and an end to end run against the real server and the "
-     "stub hub", 88),
+     "network import, the from=NAME:PROJECT@HOST header, and end to end runs "
+     "against the real server and the stub hub (old and new daemon)", 96),
     # TYPED: a fixed case table (A 55, B 39, C 16, D 17, E 15, F 31, G 24,
     # H 6 x 4 kinds + H7 + H8-H9 = 27, I 16, J 44, K 29, L 20, M 33, N 42,
     # O 18, P 5, Q 18, R 14, S 5, T 13, U 4, V 16 = 501; the lingering close

@@ -173,10 +173,11 @@ class HW:
         return finish(proc, timeout)
 
     def put(self, msg_id, seq=1, text="hello", name="other", host="elsewhere",
-            reply_to=None, sent=1700000000000, raw=None, mode=0o600):
+            reply_to=None, sent=1700000000000, raw=None, mode=0o600, project=None):
         path = os.path.join(self.spool, msg_id + ".json")
         if raw is None:
-            raw = MB.json.dumps(MB.inbound(msg_id, seq, name, host, text, reply_to, sent))
+            raw = MB.json.dumps(MB.inbound(msg_id, seq, name, host, text, reply_to, sent,
+                                           project=project))
         MB._write(path, raw, mode)
         return path
 
@@ -807,6 +808,24 @@ def _run_c(suite, fx):
         return problems, ()
     _guard(suite, GRP_C, "C10 nothing on stdout; the text once on stderr, inside its frame", silent_streams)
 
+    def project_header():
+        w = HW(fx, "c11")
+        w.put(mid("A"), seq=1, text="one", project="ai-soul.X")
+        w.put(mid("B"), seq=2, text="two", project="")
+        w.put(mid("C"), seq=3, text="three")
+        rc, out, err = w.run(timeout=6)
+        problems = []
+        m = re.fullmatch(r"\n<<peer-message nonce=(%s) msg_id=%s from=other:ai-soul\.X@elsewhere>>\none\n"
+                         r"<<end-peer-message nonce=\1>>\n"
+                         r"<<peer-message nonce=\1 msg_id=%s from=other@elsewhere>>\ntwo\n"
+                         r"<<end-peer-message nonce=\1>>\n"
+                         r"<<peer-message nonce=\1 msg_id=%s from=other@elsewhere>>\nthree\n"
+                         r"<<end-peer-message nonce=\1>>\n" % (NONCE_RE, mid("A"), mid("B"), mid("C")), err)
+        if rc != 2 or m is None:
+            problems.append("rc %r, stderr %r" % (rc, err[:500]))
+        return problems, ()
+    _guard(suite, GRP_C, "C11 from renders NAME:PROJECT@HOST, and NAME@HOST for an empty or absent project", project_header)
+
 
 # ---------------------------------------------------------------------------
 # D. re-validation
@@ -841,6 +860,12 @@ def _hostile_files():
         ("name with an at sign", variant(**{"from": {"name": "a@b", "host": "h"}})),
         ("host with a slash", variant(**{"from": {"name": "n", "host": "h/x"}})),
         ("from with an extra key", variant(**{"from": {"name": "n", "host": "h", "x": 1}})),
+        ("project with a space", variant(**{"from": {"name": "n", "project": "a b", "host": "h"}})),
+        ("project of 65 characters", variant(**{"from": {"name": "n", "project": "p" * 65, "host": "h"}})),
+        ("project with a colon", variant(**{"from": {"name": "n", "project": "a:b", "host": "h"}})),
+        ("project not a string", variant(**{"from": {"name": "n", "project": 5, "host": "h"}})),
+        ("project null", variant(**{"from": {"name": "n", "project": None, "host": "h"}})),
+        ("from with a project and an extra key", variant(**{"from": {"name": "n", "project": "p", "host": "h", "x": 1}})),
         ("from a string", variant(**{"from": "o@h"})),
         ("msgId differs from the file name", variant(msgId=mid("Y"))),
         ("msgId outside the grammar", variant(msgId="ms_short")),
@@ -966,6 +991,11 @@ def _run_d(suite, fx):
             problems.append("a record for another file name was accepted")
         if hook.validate_record([good], mid("A")) is not None:
             problems.append("a list was accepted")
+        for project in ("", "Soul.x-1_", "p" * 64):
+            with_project = MB.inbound(mid("A"), 3, text="ok", project=project)
+            rec = hook.validate_record(with_project, mid("A"))
+            if rec is None or rec["from"] != {"name": "other", "project": project, "host": "elsewhere"}:
+                problems.append("from.project %r: %r" % (project, rec))
         return problems, ()
     _guard(suite, GRP_D, "D5 validate_record: valid in, wrong file name and wrong shape out", validate_unit)
 
@@ -1381,6 +1411,29 @@ def _run_h(suite, fx):
             problems.append("reply after the hook failed: %r" % (d,))
         return problems, ()
     _guard(suite, GRP_H, "H1 the real server and stub hub: message fetched, handed over by the hook, hub sees enqueued, then read", end_to_end)
+
+    def end_to_end_project():
+        _require_hook()
+        w = MB.World(fx, "h2", new=True)
+        server = w.server()
+        other = w.other(project="Soul")
+        if not MB.registered(w, server):
+            return ["the server did not register on the new daemon"], ()
+        sent = other.send(server.info()["name"], "from a project")[1]["msgId"]
+        if not MB.wait_for(lambda: os.path.exists(MB.spool_json_path(w, sent))):
+            return ["the server never wrote the message"], ()
+        env = dict(w.env())
+        env.pop("MESSAGEBOX_POLL_MS_FOR_TEST", None)
+        env["MESSAGEBOX_HOOK_POLL_MS_FOR_TEST"] = "50"
+        proc = subprocess.Popen([sys.executable, "-I", "-B", HOOK], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+        rc, out, err = finish(proc, 8)
+        problems = []
+        if rc != 2 or not re.search(r"<<peer-message nonce=%s msg_id=%s from=other:Soul@elsewhere>>\nfrom a project\n"
+                                    % (NONCE_RE, sent), err):
+            problems.append("hook: rc %r err %r" % (rc, err[:200]))
+        return problems, ()
+    _guard(suite, GRP_H, "H2 the real server and the new daemon: a peer with a project reaches the model as other:Soul@elsewhere", end_to_end_project)
 
 
 # ---------------------------------------------------------------------------

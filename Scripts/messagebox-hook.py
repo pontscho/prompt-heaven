@@ -34,9 +34,13 @@ only after the file has rested there a moment, so a rejection never follows an
 stderr block starts with a newline (the harness glues the fixed rewakeMessage
 directly before it) and frames each message with a fresh per-wake nonce:
 
-  <<peer-message nonce=N msg_id=ms_... from=NAME@HOST reply_to=ms_...>>
+  <<peer-message nonce=N msg_id=ms_... from=NAME:PROJECT@HOST reply_to=ms_...>>
   text
   <<end-peer-message nonce=N>>
+
+`from` is NAME:PROJECT@HOST, or NAME@HOST when the sender's project is empty
+or absent (R-0074: a peer is (name, project); an old hub sends no project). It
+is the sender's address as the hub states it -- an unverified label.
 
 The text is neutralised first: every `<<peer-message` becomes
 `<< peer-message` and every `<<end-peer-message` becomes `<< end-peer-message`
@@ -207,12 +211,16 @@ def _valid_stamp(value):
 def _valid_message(item, msg_id, strict):
     """The message `item` as the spool stores it, or None when it is not the contract.
 
-    Valid ids, from.name / from.host in the grammar, integer seq and sentAt, a
-    replyTo that is an id or null, and a text that passes the character rule and
-    the size limits. `msg_id`, when given, must be the id in the record (the hook
-    passes its file name's). `strict` demands exactly the contract's keys, in the
-    record and in `from` (the hook, the last step before the model); the server
-    tolerates a key it does not know in a hub message.
+    Valid ids, from.name / from.host in the grammar, an optional from.project
+    that is '' or in the grammar (R-0074: the hub sends it once it knows
+    projects), integer seq and sentAt, a replyTo that is an id or null, and a
+    text that passes the character rule and the size limits. `msg_id`, when
+    given, must be the id in the record (the hook passes its file name's).
+    `strict` demands exactly the contract's keys, in the record and in `from`
+    ({name, host} or {name, project, host}: the hook, the last step before the
+    model); the server tolerates a key it does not know in a hub message, and
+    keeps `project` when it rebuilds `from`. The project check is inline on
+    _NAME_RE and never _valid_name, whose 1-64 refuses the empty project.
     """
     if not isinstance(item, dict):
         return None
@@ -224,7 +232,10 @@ def _valid_message(item, msg_id, strict):
         return None
     if not _valid_stamp(item.get("seq")) or not _valid_stamp(item.get("sentAt")):
         return None
-    if not (isinstance(sender, dict) and (not strict or set(sender) == {"name", "host"}) and _valid_name(sender.get("name")) and _valid_name(sender.get("host"))):
+    if not (isinstance(sender, dict) and (not strict or set(sender) in ({"name", "host"}, {"name", "project", "host"})) and _valid_name(sender.get("name")) and _valid_name(sender.get("host"))):
+        return None
+    project = sender.get("project")
+    if "project" in sender and not (isinstance(project, str) and (project == "" or _NAME_RE.match(project) is not None)):
         return None
     if reply_to is not None and not (isinstance(reply_to, str) and _MSG_ID_RE.match(reply_to)):
         return None
@@ -232,7 +243,10 @@ def _valid_message(item, msg_id, strict):
         return None
     if unsafe_text_reason(text) is not None or len(text.encode("utf-8")) > TEXT_MAX_BYTES:
         return None
-    return {"msgId": own, "seq": item["seq"], "from": {"name": sender["name"], "host": sender["host"]}, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    origin = {"name": sender["name"], "host": sender["host"]}
+    if "project" in sender:
+        origin = {"name": sender["name"], "project": project, "host": sender["host"]}
+    return {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
 
 
 SPOOL_INT_LITERAL_LIMIT = 4300
@@ -384,7 +398,7 @@ def _find_owner(sessions_dir, start_pid, hops):
             return owner
         pid = _parent_pid(pid)
     raise OwnerRefused("no Claude Code session was found above this process")
-# END GENERATED: cdb0cdd35f9d
+# END GENERATED: fc3768518576
 
 
 # ---------------------------------------------------------------------------
@@ -525,7 +539,8 @@ def take_lock(spool_fd: int) -> Optional[int]:
 def validate_record(data: Any, msg_id: str) -> Optional[dict]:
     """The spool record as the hook will use it, or None when anything about
     it is off: exactly the contract's keys, the id of its own file name, the
-    grammar on from.name / from.host / replyTo, an integer seq and sentAt, and
+    grammar on from.name / from.host / replyTo (from.project, when there, ''
+    or the grammar), an integer seq and sentAt, and
     a text that passes the character rule and the size limits. The check is
     the generated _valid_message, strict."""
     return _valid_message(data, msg_id, True)
@@ -543,8 +558,12 @@ def frame_block(records: List[dict], nonce: str) -> str:
     """The whole stderr block: a leading newline, then every message framed."""
     out = ["\n"]
     for rec in records:
+        sender = rec["from"]
+        address = sender["name"]
+        if sender.get("project"):
+            address += ":" + sender["project"]
         header = "<<peer-message nonce=%s msg_id=%s from=%s@%s" % (
-            nonce, rec["msgId"], rec["from"]["name"], rec["from"]["host"])
+            nonce, rec["msgId"], address, sender["host"])
         if rec["replyTo"] is not None:
             header += " reply_to=%s" % rec["replyTo"]
         out.append(header + ">>\n" + neutralise(rec["text"]) + "\n"

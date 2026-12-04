@@ -21,7 +21,8 @@ the owning Claude Code session the same way. This file holds that contract once:
   what a private directory is (a real directory of ours with no group or other
   bit);
 * **the grammar of a name, a host and an id** -- `[A-Za-z0-9._-]{1,64}`,
-  `ms_`/`pe_` + 22 base64url characters, an instance key of 22-43;
+  `ms_`/`pe_` + 22 base64url characters, an instance key of 22-43; a
+  sender's project (R-0074) is `''` or the name grammar;
 * **the text rule** -- a hand copy of ai-soul's `isInvisibleUnsafe` with the
   schedule predicate's `\\n`/`\\t` allow-list, plus a refusal of a
   `<system-reminder` / `</system-reminder` tag, because the harness wraps a
@@ -170,12 +171,16 @@ def _valid_stamp(value):
 def _valid_message(item, msg_id, strict):
     """The message `item` as the spool stores it, or None when it is not the contract.
 
-    Valid ids, from.name / from.host in the grammar, integer seq and sentAt, a
-    replyTo that is an id or null, and a text that passes the character rule and
-    the size limits. `msg_id`, when given, must be the id in the record (the hook
-    passes its file name's). `strict` demands exactly the contract's keys, in the
-    record and in `from` (the hook, the last step before the model); the server
-    tolerates a key it does not know in a hub message.
+    Valid ids, from.name / from.host in the grammar, an optional from.project
+    that is '' or in the grammar (R-0074: the hub sends it once it knows
+    projects), integer seq and sentAt, a replyTo that is an id or null, and a
+    text that passes the character rule and the size limits. `msg_id`, when
+    given, must be the id in the record (the hook passes its file name's).
+    `strict` demands exactly the contract's keys, in the record and in `from`
+    ({name, host} or {name, project, host}: the hook, the last step before the
+    model); the server tolerates a key it does not know in a hub message, and
+    keeps `project` when it rebuilds `from`. The project check is inline on
+    _NAME_RE and never _valid_name, whose 1-64 refuses the empty project.
     """
     if not isinstance(item, dict):
         return None
@@ -187,7 +192,10 @@ def _valid_message(item, msg_id, strict):
         return None
     if not _valid_stamp(item.get("seq")) or not _valid_stamp(item.get("sentAt")):
         return None
-    if not (isinstance(sender, dict) and (not strict or set(sender) == {"name", "host"}) and _valid_name(sender.get("name")) and _valid_name(sender.get("host"))):
+    if not (isinstance(sender, dict) and (not strict or set(sender) in ({"name", "host"}, {"name", "project", "host"})) and _valid_name(sender.get("name")) and _valid_name(sender.get("host"))):
+        return None
+    project = sender.get("project")
+    if "project" in sender and not (isinstance(project, str) and (project == "" or _NAME_RE.match(project) is not None)):
         return None
     if reply_to is not None and not (isinstance(reply_to, str) and _MSG_ID_RE.match(reply_to)):
         return None
@@ -195,7 +203,10 @@ def _valid_message(item, msg_id, strict):
         return None
     if unsafe_text_reason(text) is not None or len(text.encode("utf-8")) > TEXT_MAX_BYTES:
         return None
-    return {"msgId": own, "seq": item["seq"], "from": {"name": sender["name"], "host": sender["host"]}, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    origin = {"name": sender["name"], "host": sender["host"]}
+    if "project" in sender:
+        origin = {"name": sender["name"], "project": project, "host": sender["host"]}
+    return {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
 
 
 SPOOL_INT_LITERAL_LIMIT = 4300

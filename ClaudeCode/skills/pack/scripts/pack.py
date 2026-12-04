@@ -168,12 +168,16 @@ def _valid_stamp(value):
 def _valid_message(item, msg_id, strict):
     """The message `item` as the spool stores it, or None when it is not the contract.
 
-    Valid ids, from.name / from.host in the grammar, integer seq and sentAt, a
-    replyTo that is an id or null, and a text that passes the character rule and
-    the size limits. `msg_id`, when given, must be the id in the record (the hook
-    passes its file name's). `strict` demands exactly the contract's keys, in the
-    record and in `from` (the hook, the last step before the model); the server
-    tolerates a key it does not know in a hub message.
+    Valid ids, from.name / from.host in the grammar, an optional from.project
+    that is '' or in the grammar (R-0074: the hub sends it once it knows
+    projects), integer seq and sentAt, a replyTo that is an id or null, and a
+    text that passes the character rule and the size limits. `msg_id`, when
+    given, must be the id in the record (the hook passes its file name's).
+    `strict` demands exactly the contract's keys, in the record and in `from`
+    ({name, host} or {name, project, host}: the hook, the last step before the
+    model); the server tolerates a key it does not know in a hub message, and
+    keeps `project` when it rebuilds `from`. The project check is inline on
+    _NAME_RE and never _valid_name, whose 1-64 refuses the empty project.
     """
     if not isinstance(item, dict):
         return None
@@ -185,7 +189,10 @@ def _valid_message(item, msg_id, strict):
         return None
     if not _valid_stamp(item.get("seq")) or not _valid_stamp(item.get("sentAt")):
         return None
-    if not (isinstance(sender, dict) and (not strict or set(sender) == {"name", "host"}) and _valid_name(sender.get("name")) and _valid_name(sender.get("host"))):
+    if not (isinstance(sender, dict) and (not strict or set(sender) in ({"name", "host"}, {"name", "project", "host"})) and _valid_name(sender.get("name")) and _valid_name(sender.get("host"))):
+        return None
+    project = sender.get("project")
+    if "project" in sender and not (isinstance(project, str) and (project == "" or _NAME_RE.match(project) is not None)):
         return None
     if reply_to is not None and not (isinstance(reply_to, str) and _MSG_ID_RE.match(reply_to)):
         return None
@@ -193,7 +200,10 @@ def _valid_message(item, msg_id, strict):
         return None
     if unsafe_text_reason(text) is not None or len(text.encode("utf-8")) > TEXT_MAX_BYTES:
         return None
-    return {"msgId": own, "seq": item["seq"], "from": {"name": sender["name"], "host": sender["host"]}, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    origin = {"name": sender["name"], "host": sender["host"]}
+    if "project" in sender:
+        origin = {"name": sender["name"], "project": project, "host": sender["host"]}
+    return {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
 
 
 SPOOL_INT_LITERAL_LIMIT = 4300
@@ -345,7 +355,7 @@ def _find_owner(sessions_dir, start_pid, hops):
             return owner
         pid = _parent_pid(pid)
     raise OwnerRefused("no Claude Code session was found above this process")
-# END GENERATED: cdb0cdd35f9d
+# END GENERATED: fc3768518576
 
 
 # ---------------------------------------------------------------------------
@@ -1457,6 +1467,8 @@ def _label(raw: Any, fallback: str) -> str:
 
 def resolve_member(arg_member, cfg, env=None, cwd=None):
     """The member name: `--member`, else pack.json `member`, else
+    MESSAGEBOX_NAME (the messagebox's own name, R-0074; off the member
+    grammar it is a refusal, as the messagebox refuses to start), else
     CLAUDE_LOOP_ENTITY (judged ^[a-z0-9-]{1,64}$; off the grammar it is skipped
     with one note), else the messagebox `_label` of the cwd basename (its base
     name rule, so a session's member is its peer name)."""
@@ -1466,7 +1478,13 @@ def resolve_member(arg_member, cfg, env=None, cwd=None):
         return arg_member
     if cfg is not None and cfg.member is not None:
         return cfg.member
-    entity = (os.environ if env is None else env).get("CLAUDE_LOOP_ENTITY") or None
+    environ = os.environ if env is None else env
+    mb_name = environ.get("MESSAGEBOX_NAME") or None
+    if mb_name is not None:
+        if not _MEMBER_RE.match(mb_name):
+            die("MESSAGEBOX_NAME must be 1-64 of [A-Za-z0-9._-] with a letter or digit")
+        return mb_name
+    entity = environ.get("CLAUDE_LOOP_ENTITY") or None
     if entity is not None:
         if _ENTITY_RE.match(entity):
             return entity
@@ -1506,13 +1524,55 @@ def project_of(top):
     return name
 
 
-def resolve_project(arg_project, top):
-    """`--project` (judged by the project grammar), else project_of(top)."""
+_MB_PROJECT_RAW_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z", re.ASCII)
+
+
+def messagebox_project(env=None):
+    """The session's messagebox project (MESSAGEBOX_PROJECT, R-0074) as the
+    board spells it, or None when it is not set. The RAW value is judged
+    before it is lower-cased -- ASCII only, so U+212A KELVIN SIGN cannot
+    lower to `k` and pass -- then lower-cased, since the board compares
+    projects case-insensitively. Set but empty is a refusal of its own: pack
+    never quietly falls back to the derived project for such a session."""
+    raw = (os.environ if env is None else env).get("MESSAGEBOX_PROJECT")
+    if raw is None:
+        return None
+    if raw == "":
+        die("this session's messagebox project is empty (MESSAGEBOX_PROJECT is set to ''); pass --project")
+    if not raw.isascii() or not _MB_PROJECT_RAW_RE.match(raw) or not _PROJECT_RE.match(raw.lower()):
+        die("MESSAGEBOX_PROJECT must be [A-Za-z0-9][A-Za-z0-9._-]{0,63} (ASCII) for the board")
+    return raw.lower()
+
+
+def resolve_project(arg_project, top, env=None):
+    """For the identity commands (claim, update, propose; C-8): `--project`
+    (judged by the project grammar), else MESSAGEBOX_PROJECT (see
+    messagebox_project), else project_of(top) -- `top` None finds it."""
     if arg_project is not None:
         if not _PROJECT_RE.match(arg_project):
             die("--project must be [a-z0-9][a-z0-9._-]{0,63}")
         return arg_project
-    return project_of(top)
+    mb_project = messagebox_project(env)
+    if mb_project is not None:
+        return mb_project
+    return project_of(find_toplevel() if top is None else top)
+
+
+def repository_project(arg_project, top, env=None):
+    """For sync and apply (F5, "the repo decides"): `--project`, else
+    project_of(top) -- never MESSAGEBOX_PROJECT. A set MESSAGEBOX_PROJECT whose
+    lower-cased value differs from that project is a refusal naming both."""
+    if arg_project is not None:
+        if not _PROJECT_RE.match(arg_project):
+            die("--project must be [a-z0-9][a-z0-9._-]{0,63}")
+        project = arg_project
+    else:
+        project = project_of(top)
+    mb_project = messagebox_project(env)
+    if mb_project is not None and mb_project != project:
+        die("MESSAGEBOX_PROJECT is %s but this command works on project %s; "
+            "they must match (unset it or fix it)" % (mb_project, project))
+    return project
 
 
 # ---------------------------------------------------------------------------
@@ -1706,7 +1766,7 @@ def cmd_sync(args):
     cfg = load_config(args.config)
     top = find_toplevel()
     member = resolve_member(args.member, cfg)
-    project = resolve_project(args.project, top)
+    project = repository_project(args.project, top)
     work_dir = resolve_work_dir(top, cfg.work_dir)
     plans = collect_plans(top, work_dir)
     export = None
@@ -1993,10 +2053,8 @@ def cmd_pull(args):
 
 
 def _project_of_args(args):
-    """`--project`, else the git toplevel's project name."""
-    if args.project is not None:
-        return resolve_project(args.project, None)
-    return project_of(find_toplevel())
+    """`--project`, else MESSAGEBOX_PROJECT, else the git toplevel's project name."""
+    return resolve_project(args.project, None)
 
 
 def _item_arg(value):
@@ -2137,7 +2195,7 @@ def cmd_apply(args):
     cfg = load_config(args.config)
     member = resolve_member(args.member, cfg)
     top = find_toplevel()
-    project = resolve_project(args.project, top)
+    project = repository_project(args.project, top)
     try:
         who, _cards, events, _version = _pull(cfg, member)
     except HubError as exc:

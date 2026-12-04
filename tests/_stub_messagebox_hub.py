@@ -33,6 +33,26 @@ route `*` matches every route. Every request is recorded in `requests`.
 The raw bearer token is never stored in `requests`: only whether it was
 accepted. `seen_tokens` is the set of Authorization values received, for the
 tests that prove a token stayed home.
+
+Two daemons (R-0074). The DEFAULT is the old one, the daemon before R-0074:
+register takes exactly {instanceKey, name, host}, so a body carrying `project`
+is a 400. That 400 is the client's protocol probe: such a request is recorded
+with `probe: True`, and `count`, `bodies` and `times` leave probes out unless
+asked (`probes=True`), so a row that counts registers keeps its meaning.
+`StubHub(new=True)` is the R-0074 daemon: register takes an optional
+`project` (`''` or the name grammar) and answers `project` and
+`features: ["project", "superseded"]` (on a legacy body too); identity is
+(token, lower(name), lower(project)) with no suffixing for a body that
+carries `project`; a register for an address held by a non-gone row of the
+SAME token takes it over (new key, same peerId, queue kept) unless that row
+is a LIVE keyless (legacy) one; a live holder of another token, or a live
+legacy row, is `409 {"error":"conflict"}` + `X-Peer-Refusal: name-taken`;
+poll / send / bye take an optional `instanceKey` and answer
+`409` + `X-Peer-Refusal: superseded` for a wrong key, or for none on a keyed
+row (after the 404 check); list and status stay strict (an `instanceKey` there
+is a 400); `from`, list rows and the send answer carry `project`; `to` is
+`name[:project][@host]`. A stale keyed row is revived by its poll without a
+rename. The `status` fault takes `refusal` to add the header to any status.
 """
 
 import hashlib
@@ -59,12 +79,21 @@ MAX_MESSAGES = 1000
 POLL_BATCH = 20
 POLL_TEXT_BYTES = 65536
 POLL_MS = 3000
+FEATURES = ["project", "superseded"]
+ADDRESS_RE = re.compile(r"([A-Za-z0-9._-]{1,64})(?::([A-Za-z0-9._-]{1,64}))?(?:@([A-Za-z0-9._-]{1,64}))?\Z")
 
 
 class Bad(Exception):
-    def __init__(self, status, why=""):
+    def __init__(self, status, why="", headers=(), payload=None):
         super().__init__(why)
         self.status = status
+        self.headers = tuple(headers)
+        self.payload = payload
+
+
+def _refusal(code):
+    """A 409 with the closed X-Peer-Refusal code and the fixed body."""
+    return Bad(409, code, headers=(("X-Peer-Refusal", code),), payload={"error": "conflict"})
 
 
 def _no_dups(pairs):
@@ -114,7 +143,8 @@ class _QuietServer(ThreadingHTTPServer):
 
 
 class StubHub:
-    def __init__(self, token=None, stale_s=90.0, ttl_s=7 * 86400.0):
+    def __init__(self, token=None, stale_s=90.0, ttl_s=7 * 86400.0, new=False):
+        self.new = new
         self.token = token or "aisc1_" + secrets.token_urlsafe(24)
         self.tokens = {self.token}
         self.stale_s = stale_s
@@ -174,17 +204,29 @@ class StubHub:
         with self.lock:
             self.peers.pop(peer_id, None)
 
-    def count(self, route):
+    def count(self, route, probes=False):
         with self.lock:
-            return sum(1 for r in self.requests if r["route"] == route)
+            return sum(1 for r in self.requests if r["route"] == route
+                       and (probes or not r.get("probe")))
 
-    def bodies(self, route):
+    def bodies(self, route, probes=False):
         with self.lock:
-            return [r["body"] for r in self.requests if r["route"] == route]
+            return [r["body"] for r in self.requests if r["route"] == route
+                    and (probes or not r.get("probe"))]
 
-    def times(self, route):
+    def times(self, route, probes=False):
         with self.lock:
-            return [r["t"] for r in self.requests if r["route"] == route]
+            return [r["t"] for r in self.requests if r["route"] == route
+                    and (probes or not r.get("probe"))]
+
+    def probes(self):
+        """The register bodies the OLD daemon refused for their `project` member."""
+        with self.lock:
+            return [r["body"] for r in self.requests if r.get("probe")]
+
+    def statuses(self, route):
+        with self.lock:
+            return [r["status"] for r in self.requests if r["route"] == route]
 
     def peer_by_name(self, name):
         with self.lock:
@@ -207,12 +249,20 @@ class StubHub:
         with self.lock:
             self.messages[msg_id]["created"] -= seconds
 
-    def enqueue(self, to_name, text, from_name="other", from_host="elsewhere", reply_to=None):
-        """Put a message into `to_name`'s queue as if a peer had sent it."""
+    def enqueue(self, to_name, text, from_name="other", from_host="elsewhere", reply_to=None,
+                from_project=None):
+        """Put a message into `to_name`'s queue as if a peer had sent it.
+        `from_project` puts a `project` into `from` (always there on the new
+        daemon, `''` when not given)."""
         with self.lock:
             target = self._live_by_name(to_name)
             return self._new_message(None, target["peer_id"], from_name, from_host,
-                                     text, reply_to)
+                                     text, reply_to, from_project)
+
+    def peer_by_id(self, peer_id):
+        with self.lock:
+            peer = self.peers.get(peer_id)
+            return dict(peer) if peer else None
 
     # -- internals (lock held) --------------------------------------------------
 
@@ -226,16 +276,44 @@ class StubHub:
                 return peer
         return None
 
-    def _new_message(self, from_peer, to_peer, from_name, from_host, text, reply_to):
+    def _live_by_address(self, name, project):
+        for peer in self.peers.values():
+            if (self._live(peer) and peer["name"].lower() == name.lower()
+                    and peer.get("project", "").lower() == project.lower()):
+                return peer
+        return None
+
+    def _new_message(self, from_peer, to_peer, from_name, from_host, text, reply_to,
+                     from_project=None):
         self.seq += 1
         msg_id = "ms_" + secrets.token_urlsafe(16)
         self.messages[msg_id] = {
             "msg_id": msg_id, "seq": self.seq, "from_peer": from_peer,
             "to_peer": to_peer, "from_name": from_name, "from_host": from_host,
+            "from_project": from_project,
             "text": text, "reply_to": reply_to, "state": "queued",
             "created": time.time(), "updated": time.time()}
         self.order.append(msg_id)
         return msg_id
+
+    def _from(self, msg):
+        out = {"name": msg["from_name"], "host": msg["from_host"]}
+        if self.new or msg["from_project"] is not None:
+            out = {"name": msg["from_name"], "project": msg["from_project"] or "",
+                   "host": msg["from_host"]}
+        return out
+
+    def _guard_key(self, body, peer):
+        """R-0074 FR-6, after the 404 check: a wrong key, or none on a keyed row."""
+        if not self.new:
+            return
+        key = body.get("instanceKey")
+        if key is not None and not KEY_RE.match(key):
+            raise Bad(400, "instanceKey grammar")
+        if key is None and peer.get("keyed"):
+            raise _refusal("superseded")
+        if key is not None and key != peer["instance_key"]:
+            raise _refusal("superseded")
 
     def _state_of(self, msg):
         if msg["state"] != "read" and msg["state"] != "expired" \
@@ -291,11 +369,23 @@ class StubHub:
         if extra:
             raise Bad(400, "unknown key")
 
+    def _answer(self, peer):
+        out = {"peerId": peer["peer_id"], "name": peer["name"], "pollMs": POLL_MS,
+               "staleMs": int(self.stale_s * 1000)}
+        if self.new:
+            out.update(project=peer.get("project", ""), features=list(FEATURES))
+        return out
+
     def _r_register(self, body, token_hash):
-        self._need(body, {"instanceKey": str, "name": str, "host": str})
+        if self.new:
+            self._need(body, {"instanceKey": str, "name": str, "host": str, "project?": str})
+        else:
+            self._need(body, {"instanceKey": str, "name": str, "host": str})
         if not (KEY_RE.match(body["instanceKey"]) and NAME_RE.match(body["name"])
                 and NAME_RE.match(body["host"])):
             raise Bad(400, "grammar")
+        if "project" in body:
+            return self._register_project(body, token_hash)
         existing = None
         for peer in self.peers.values():
             if peer["instance_key"] == body["instanceKey"]:
@@ -305,8 +395,7 @@ class StubHub:
                 raise Bad(404)
             if not existing["gone"]:
                 existing["last_seen"] = time.monotonic()
-                return {"peerId": existing["peer_id"], "name": existing["name"],
-                        "pollMs": POLL_MS, "staleMs": int(self.stale_s * 1000)}
+                return self._answer(existing)
         live = [p for p in self.peers.values() if self._live(p)]
         if existing is None and len(live) >= MAX_LIVE_PEERS:
             raise Bad(409)
@@ -318,15 +407,59 @@ class StubHub:
             name = "%s-%d" % (body["name"], n)
         if existing is None:
             existing = {"peer_id": "pe_" + secrets.token_urlsafe(16),
-                        "instance_key": body["instanceKey"], "token_hash": token_hash}
+                        "instance_key": body["instanceKey"], "token_hash": token_hash,
+                        "project": "", "keyed": False}
             self.peers[existing["peer_id"]] = existing
         existing.update(name=name, host=body["host"], gone=False,
                         last_seen=time.monotonic())
-        return {"peerId": existing["peer_id"], "name": name, "pollMs": POLL_MS,
-                "staleMs": int(self.stale_s * 1000)}
+        return self._answer(existing)
+
+    def _register_project(self, body, token_hash):
+        """The new daemon's register for a body that carries `project`."""
+        project = body["project"]
+        if project and not NAME_RE.match(project):
+            raise Bad(400, "project grammar")
+        if not project and body["name"].lower() == "hub":
+            raise Bad(400, "reserved")
+        existing = None
+        for peer in self.peers.values():
+            if peer["instance_key"] == body["instanceKey"]:
+                existing = peer
+        if existing is not None:
+            if existing["token_hash"] != token_hash:
+                raise Bad(404)
+            if not existing["gone"]:
+                existing["last_seen"] = time.monotonic()
+                return self._answer(existing)
+        holder = None
+        for peer in self.peers.values():
+            if (not peer["gone"] and peer["name"].lower() == body["name"].lower()
+                    and peer.get("project", "").lower() == project.lower()):
+                if self._live(peer) or peer["token_hash"] == token_hash:
+                    holder = peer
+                    if self._live(peer):
+                        break
+        if holder is not None:
+            live = self._live(holder)
+            if live and holder["token_hash"] != token_hash:
+                raise _refusal("name-taken")
+            if live and not holder.get("keyed"):
+                raise _refusal("name-taken")
+            # takeover: the same peerId, a new key and host, the queue kept
+            holder.update(instance_key=body["instanceKey"], host=body["host"], keyed=True,
+                          gone=False, last_seen=time.monotonic())
+            return self._answer(holder)
+        live = [p for p in self.peers.values() if self._live(p)]
+        if len(live) >= MAX_LIVE_PEERS:
+            raise Bad(409)
+        peer = {"peer_id": "pe_" + secrets.token_urlsafe(16), "instance_key": body["instanceKey"],
+                "token_hash": token_hash, "name": body["name"], "project": project,
+                "host": body["host"], "keyed": True, "gone": False, "last_seen": time.monotonic()}
+        self.peers[peer["peer_id"]] = peer
+        return self._answer(peer)
 
     def _r_poll(self, body, token_hash):
-        self._need(body, {"peerId": str, "acks?": list})
+        self._need(body, self._keyed_spec({"peerId": str, "acks?": list}))
         peer = self._peer_for(body, token_hash)
         acks = body.get("acks", [])
         if len(acks) > 50:
@@ -336,7 +469,10 @@ class StubHub:
                     and isinstance(ack["msgId"], str) and ID_RE.match(ack["msgId"])
                     and ack["state"] in ACK_STATES):
                 raise Bad(400, "ack")
-        if peer["gone"] or not self._live(peer):
+        self._guard_key(body, peer)
+        if peer.get("keyed"):
+            peer["gone"] = False            # a keyed row is revived without a rename
+        elif peer["gone"] or not self._live(peer):
             peer["gone"] = False
             taken = {p["name"].lower() for p in self.peers.values()
                      if p is not peer and self._live(p)}
@@ -358,25 +494,51 @@ class StubHub:
                 break
             total += size
             out.append({"msgId": msg_id, "seq": msg["seq"],
-                        "from": {"name": msg["from_name"], "host": msg["from_host"]},
+                        "from": self._from(msg),
                         "text": msg["text"], "replyTo": msg["reply_to"],
                         "sentAt": int(msg["created"] * 1000)})
-        return {"messages": out, "seq": self.seq, "name": peer["name"]}
+        answer = {"messages": out, "seq": self.seq, "name": peer["name"]}
+        if self.new:
+            answer["project"] = peer.get("project", "")
+        return answer
+
+    def _keyed_spec(self, spec):
+        return dict(spec, **{"instanceKey?": str}) if self.new else spec
+
+    def _row(self, p, peer):
+        row = {"name": p["name"], "host": p["host"],
+               "lastSeenAt": int(time.time() * 1000), "self": p is peer}
+        if self.new:
+            row = {"name": p["name"], "project": p.get("project", ""), "host": p["host"],
+                   "lastSeenAt": row["lastSeenAt"], "self": p is peer}
+        return row
 
     def _r_list(self, body, token_hash):
         self._need(body, {"peerId": str})
         peer = self._peer_for(body, token_hash)
         peer["last_seen"] = time.monotonic()
-        return {"peers": [{"name": p["name"], "host": p["host"],
-                           "lastSeenAt": int(time.time() * 1000),
-                           "self": p is peer}
-                          for p in self.peers.values() if self._live(p)]}
+        return {"peers": [self._row(p, peer) for p in self.peers.values() if self._live(p)]}
+
+    def _target(self, to):
+        """The live peer `to` names: the bare name on the old daemon, an
+        address name[:project][@host] on the new one; None when there is none."""
+        if not self.new:
+            return self._live_by_name(to)
+        match = ADDRESS_RE.match(to)
+        if match is None:
+            raise Bad(400, "to")
+        target = self._live_by_address(match.group(1), match.group(2) or "")
+        if target is not None and match.group(3) and match.group(3).lower() != target["host"].lower():
+            return None
+        return target
 
     def _r_send(self, body, token_hash):
-        self._need(body, {"peerId": str, "to?": str, "replyTo?": str, "text": str})
+        self._need(body, self._keyed_spec({"peerId": str, "to?": str, "replyTo?": str,
+                                           "text": str}))
         if ("to" in body) == ("replyTo" in body):
             raise Bad(400, "exactly one of to / replyTo")
         peer = self._peer_for(body, token_hash)
+        self._guard_key(body, peer)
         reply_to = body.get("replyTo")
         if reply_to is not None:
             # routed by identity: the replied message's sender, never a name
@@ -387,7 +549,7 @@ class StubHub:
             if target is None or not self._live(target):
                 raise Bad(404)
         else:
-            target = self._live_by_name(body["to"])
+            target = self._target(body["to"])
             if target is None:
                 raise Bad(404)
             if target is peer:
@@ -401,8 +563,13 @@ class StubHub:
             raise Bad(409)
         msg_id = self._new_message(peer["peer_id"], target["peer_id"], peer["name"],
                                    peer["host"],
-                                   unicodedata.normalize("NFC", body["text"]), reply_to)
-        return {"msgId": msg_id, "to": {"name": target["name"], "host": target["host"]}}
+                                   unicodedata.normalize("NFC", body["text"]), reply_to,
+                                   peer.get("project", "") if self.new else None)
+        to = {"name": target["name"], "host": target["host"]}
+        if self.new:
+            to = {"name": target["name"], "project": target.get("project", ""),
+                  "host": target["host"]}
+        return {"msgId": msg_id, "to": to}
 
     def _r_status(self, body, token_hash):
         self._need(body, {"peerId": str, "msgIds": list})
@@ -422,11 +589,12 @@ class StubHub:
         return {"messages": out}
 
     def _r_bye(self, body, token_hash):
-        self._need(body, {"peerId": str, "undelivered?": list})
+        self._need(body, self._keyed_spec({"peerId": str, "undelivered?": list}))
         peer = self._peer_for(body, token_hash)
         ids = body.get("undelivered", [])
         if len(ids) > 200 or not all(isinstance(i, str) and ID_RE.match(i) for i in ids):
             raise Bad(400, "undelivered")
+        self._guard_key(body, peer)
         peer["gone"] = True
         for msg_id in ids:
             msg = self.messages.get(msg_id)
@@ -497,11 +665,15 @@ def _make_handler(hub):
                 if not isinstance(body, dict):
                     raise Bad(400, "shape")
                 record["body"] = body
+                if route == "register" and not hub.new and "project" in body:
+                    record["probe"] = True      # the old daemon refuses it: 400
                 with hub.lock:
                     payload = hub.handle(route, body,
                                          hashlib.sha256(token.encode()).hexdigest())
             except Bad as exc:
-                status, payload = exc.status, {"error": "refused"}
+                status = exc.status
+                payload = exc.payload if exc.payload is not None else {"error": "refused"}
+                headers = exc.headers
             record["status"] = status
             if route == "poll" and status == 200:
                 record["delivered"] = [m["msgId"] for m in payload["messages"]]
@@ -513,6 +685,8 @@ def _make_handler(hub):
                 headers = ()
                 if fault.get("retry_after") is not None:
                     headers = (("Retry-After", str(fault["retry_after"])),)
+                if fault.get("refusal") is not None:
+                    headers += (("X-Peer-Refusal", str(fault["refusal"])),)
                 record["status"] = fault.get("status", 503)
                 self._reply(record["status"], {"error": "fault"}, headers=headers)
                 return True
