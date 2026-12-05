@@ -46,7 +46,20 @@ Groups:
   N  R-0074 -- (name, project) identity: the old-daemon 400 probe and the
      legacy latch, the keyed protocol (instanceKey on poll/send/bye only),
      name:project addressing, takeover, superseded and name-taken
-  S  the stub hub itself, old daemon (default) and new (StubHub(new=True))
+  O  R-0116 -- the marker fold (raw and folded, the daemon's phrases) and the
+     file name rule, a port of ai-soul's peerFileNameProblem; _valid_file
+  P  R-0116 -- send / reply with a file: the streamed upload, local
+     refusals, the feature gate, the status map, the transfer cap
+  Q  R-0116 -- fetch: the S-L1 write under the session cwd, the refusals,
+     a tampered or stalled get, the deadline
+  S  the stub hub itself, old daemon (default) and new (StubHub(new=True)),
+     and the file routes (StubHub(new=True, files=True))
+
+R-0116 rows were written RED first, in two batches: O1-O10, H-c (and the
+hook's I5) before the canonical marker fold and file grammar; A-f, A-e, H-a,
+H-b, P1-P12 and Q1-Q11 before the server's file transfer and fetch. The
+code-mode security review's fix round added P13-P16 and Q12-Q18, also RED
+first, against the then-green server.
 """
 
 import hashlib
@@ -93,6 +106,9 @@ GRP_J = "J. shutdown and sweep"
 GRP_K = "K. handler crash"
 GRP_L = "L. concurrency"
 GRP_N = "N. R-0074 identity and the daemon protocol"
+GRP_O = "O. R-0116 the marker fold and the file name rule"
+GRP_P = "P. R-0116 sending a file"
+GRP_Q = "Q. R-0116 fetching a file"
 GRP_S = "S. the stub hub"
 
 RPC_TIMEOUT = 20.0
@@ -309,7 +325,7 @@ class World:
     """One scenario: sessions dir, spool root, token file, stub hub."""
 
     def __init__(self, fx, label, entrypoint="cli", cwd="/work/proj", session=True,
-                 poll_ms=100, new=False):
+                 poll_ms=100, new=False, files=False, real_cwd=False):
         _require_server()
         fx.worlds.append(self)
         self.dir = tempfile.mkdtemp(prefix=label + "-", dir=fx.base)
@@ -318,8 +334,16 @@ class World:
         os.mkdir(self.sessions)
         os.mkdir(self.root, 0o700)
         os.chmod(self.root, 0o700)
-        # new=True: the R-0074 daemon; the default is the old one (the stub's)
-        self.hub = SH.StubHub(new=new).start()
+        # real_cwd=True (R-0116 fetch rows): the session's cwd is a real 0755
+        # directory of this world, where `fetch` writes .claude/messagebox/
+        if real_cwd:
+            cwd = os.path.join(self.dir, "cwd")
+            os.mkdir(cwd)
+            os.chmod(cwd, 0o755)
+        self.cwd = cwd
+        # new=True: the R-0074 daemon; the default is the old one (the stub's);
+        # files=True: the R-0072 daemon that also serves files (always new)
+        self.hub = SH.StubHub(new=new or files, files=files).start()
         self.token = self.hub.token
         self.token_path = _write(os.path.join(self.dir, "token"), self.token + "\n")
         self.pid = os.getpid()
@@ -388,6 +412,93 @@ def api(hub, route, body=None, token="default", raw=None, headers=None):
         return resp.status, parsed, dict(resp.getheaders())
     finally:
         conn.close()
+
+
+def file_upload(hub, data, name="note.txt", peer_id=None, key=None, token="default",
+                length="auto", quote_name=True, extra=None):
+    """(status, parsed-or-None, headers) of one raw POST /peers/files/upload.
+    `length` None omits Content-Length; a string is sent as it is. The body is
+    written in 64 KiB chunks and a reset mid-body still reads the answer."""
+    from urllib.parse import quote
+    conn = http.client.HTTPConnection("127.0.0.1", hub.port, timeout=30)
+    try:
+        conn.putrequest("POST", "/peers/files/upload", skip_accept_encoding=True)
+        tok = hub.token if token == "default" else token
+        if tok is not None:
+            conn.putheader("Authorization", "Bearer " + tok)
+        conn.putheader("Content-Type", "application/octet-stream")
+        if length == "auto":
+            conn.putheader("Content-Length", str(len(data)))
+        elif length is not None:
+            conn.putheader("Content-Length", length)
+        if name is not None:
+            conn.putheader("X-Upload-Name", quote(name, safe="") if quote_name else name)
+        if peer_id is not None:
+            conn.putheader("X-Peer-Id", peer_id)
+        if key is not None:
+            conn.putheader("X-Peer-Instance-Key", key)
+        for k, v in (extra or {}).items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        try:
+            for i in range(0, len(data), 65536):
+                conn.send(data[i:i + 65536])
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        resp = conn.getresponse()
+        payload = resp.read()
+        try:
+            parsed = json.loads(payload)
+        except ValueError:
+            parsed = None
+        return resp.status, parsed, dict(resp.getheaders())
+    finally:
+        conn.close()
+
+
+def file_get(hub, body, token="default"):
+    """(status, headers, bytes) of one POST /peers/files/get."""
+    conn = http.client.HTTPConnection("127.0.0.1", hub.port, timeout=30)
+    hdrs = {"Content-Type": "application/json"}
+    tok = hub.token if token == "default" else token
+    if tok is not None:
+        hdrs["Authorization"] = "Bearer " + tok
+    try:
+        conn.request("POST", "/peers/files/get", json.dumps(body).encode("utf-8"), hdrs)
+        resp = conn.getresponse()
+        try:
+            data = resp.read()
+        except http.client.IncompleteRead as exc:
+            data = exc.partial
+        return resp.status, dict(resp.getheaders()), data
+    finally:
+        conn.close()
+
+
+def peer_send_file(peer, to, text, data, name, reply_to=None):
+    """A keyed stub peer uploads `data` as `name` and sends it to `to` (or as a
+    reply); (msgId or None, meta-or-None, send status)."""
+    status, meta, _h = file_upload(peer.hub, data, name=name, peer_id=peer.peer_id, key=peer.key)
+    if status != 200:
+        return None, None, status
+    body = peer._keyed({"peerId": peer.peer_id, "text": text, "fileId": meta["fileId"]})
+    if reply_to:
+        body["replyTo"] = reply_to
+    else:
+        body["to"] = to
+    status, ans, _h = api(peer.hub, "send", body, peer.token)
+    return (ans or {}).get("msgId"), meta, status
+
+
+def local_file(world, name, data, mode=0o600):
+    """A file the session will attach, under the world's own `files/` dir."""
+    folder = os.path.join(world.dir, "files")
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, name)
+    with open(path, "wb") as fh:
+        fh.write(data)
+    os.chmod(path, mode)
+    return path
 
 
 class Peer:
@@ -513,7 +624,8 @@ def _run_a(suite, fx):
             problems.append("tools: %r" % [t.get("name") for t in tools])
         else:
             enum = tools[0]["inputSchema"]["properties"]["function"].get("enum")
-            if enum != ["info", "list", "send", "reply", "ack", "status"]:
+            # R-0116 (K-1): fetch is in the static enum, refused at run time without files
+            if enum != ["info", "list", "send", "reply", "ack", "status", "fetch"]:
                 problems.append("function enum %r" % (enum,))
         return problems, ()
     _guard(suite, GRP_A, "A2 tools/list is exactly messagebox_call", one_tool)
@@ -636,6 +748,54 @@ def _run_a(suite, fx):
         return problems, ()
     _guard(suite, GRP_A, "A13 params without a function are refused, the empty call is the status", function_missing)
 
+    def file_surface():
+        # R-0116 Step 3, RED first: no fetch function and no file parameter yet.
+        c = bare()
+        problems = []
+        tool = (c.rpc("tools/list").get("result", {}).get("tools") or [{}])[0]
+        props = tool.get("inputSchema", {}).get("properties", {})
+        if "fetch" not in (props.get("function") or {}).get("enum", []):
+            problems.append("fetch is not in the function enum")
+        if ((props.get("params") or {}).get("properties") or {}).get("file", {}).get("type") != "string":
+            problems.append("file is not a string in the params schema")
+        if "fetch" not in c.call()[1]:
+            problems.append("the status line does not list fetch")
+        is_error, text, _s = c.call("fetc", {})
+        if is_error is not True or "Did you mean 'fetch'?" not in text:
+            problems.append("near miss fetc: %r" % text[-120:])
+        for fn, params in (("ack", {"msg_id": MSG_A, "file": "/tmp/x"}),
+                           ("fetch", {"msg_id": MSG_A, "file": "/tmp/x"})):
+            is_error, text, data = c.call(fn, params)
+            if _err_code(data) != "inactive" or "Unknown params" in text:
+                problems.append("%s with file was not dropped by the schema filter: %r" % (fn, text[-120:]))
+        return problems, ()
+    _guard(suite, GRP_A, "A-f R-0116: fetch is listed and pointed at, file is in the schema, file on ack/fetch is dropped", file_surface)
+
+    def empty_file():
+        # R-0116 Step 3, RED first (K-21): an empty file is refused, never dropped.
+        w = World(fx, "ae", files=True)
+        c = w.server()
+        other = w.other(project="")
+        if not registered(w, c):
+            return ["did not register"], ()
+        problems = []
+        mid = other.send(c.info()["name"], "a question")[1]["msgId"]
+        wait_for(lambda: os.path.exists(spool_json_path(w, mid)))
+        sends = w.hub.count("send")
+        for fn, params in (("send", {"to": "other", "text": "x", "file": ""}),
+                           ("reply", {"msg_id": mid, "text": "x", "file": ""})):
+            is_error, text, data = c.call(fn, params)
+            if is_error is not True or _err_code(data) != "invalid_params" \
+                    or "file must be an absolute path" not in text:
+                problems.append("%s with file '': %r %r" % (fn, _err_code(data), text[-120:]))
+        if w.hub.count("send") != sends or w.hub.count("upload"):
+            problems.append("an empty file reached the hub")
+        is_error, text, _d = c.call("send", {"to": "other", "text": "no file"})
+        if is_error:
+            problems.append("a send without file failed: %r" % text[-120:])
+        return problems, ()
+    _guard(suite, GRP_A, "A-e R-0116: send/reply with file '' is invalid_params, nothing sent; no file still sends", empty_file)
+
     def teardown():
         c = holder.pop("c", None)
         rc = c.close() if c else 0
@@ -691,7 +851,9 @@ ALLOWED_TEXTS = [
     ("astral emoji", "ok \U0001f600 done"),
     ("braille blank U+2800 (So, not ignorable)", "a⠀b"),
     ("no-break space and em space", "a b c"),
-    ("a lookalike tag without the marker", "<system reminder> and <reminder>"),
+    # R-0116 (D2): "<system reminder>" folds to "<systemreminder" and is refused
+    # now; the near miss has no "<" before "system" and folds to no marker
+    ("a near miss without the marker", "system reminder (no bracket) and <reminder>"),
 ]
 
 
@@ -721,7 +883,7 @@ def _run_b(suite, fx):
             if why is not None or prepared is None:
                 problems.append("%s refused: %r / %r" % (label, why, prep_why))
         return problems, ()
-    _guard(suite, GRP_B, "B2 the allowed set: \\n and \\t, accents, CJK, emoji, a lookalike", allowed)
+    _guard(suite, GRP_B, "B2 the allowed set: \\n and \\t, accents, CJK, emoji, a near miss", allowed)
 
     def crlf_nfc():
         mod = _mod()
@@ -2699,6 +2861,55 @@ def _run_h(suite, fx):
         return problems, ()
     _guard(suite, GRP_H, "H6 a message the server refuses is acked rejected once and never delivered again", refused_is_acked_rejected)
 
+    def folded_marker_text():
+        # R-0116 (D2), RED in the Step 1 batch: the server before the canonical
+        # fold stored this text, its raw rule seeing no "<system-reminder".
+        w = World(fx, "hc")
+        c = w.server()
+        other = w.other()
+        registered(w, c)
+        me = c.info()["name"]
+        bad = w.hub.enqueue(me, "a < system_reminder b", from_name="other")   # bypasses the hub's rule
+        good = other.send(me, "fine")[1]["msgId"]
+        problems = []
+        if not wait_for(lambda: w.hub.message_state(bad) == "rejected"):
+            problems.append("the hub saw %r for the folded-marker text" % w.hub.message_state(bad))
+        wait_for(lambda: os.path.exists(spool_json_path(w, good)))
+        if [n for n in spool_files(w) if n.startswith(bad)]:
+            problems.append("the folded-marker text was stored: %r" % spool_files(w))
+        if not os.path.exists(spool_json_path(w, good)):
+            problems.append("the good message behind it was held back")
+        return problems, ()
+    _guard(suite, GRP_H, "H-c R-0116: a poll text carrying only a folded marker is not stored and is acked rejected", folded_marker_text)
+
+    def dropped_file(label, bad_file):
+        # R-0116 Step 3, RED first: the file is dropped since Step 1, the K-18
+        # log line comes with Step 4.
+        def run():
+            w = World(fx, label)
+            w.hub.fault("poll", "raw", count=1000,
+                        body=poll_answer(dict(inbound(MSG_A, text="kept " + CANARY), file=bad_file)))
+            c = w.server()
+            problems = []
+            if not wait_for(lambda: os.path.exists(spool_json_path(w, MSG_A))):
+                return ["the message was not stored"], ()
+            wait_for(lambda: w.hub.count("poll") >= 6, 15)
+            time.sleep(0.2)
+            stored = read_json(spool_json_path(w, MSG_A))
+            if "file" in stored or stored.get("text") != "kept " + CANARY:
+                problems.append("stored %r" % ({k: v for k, v in stored.items() if k != "text"},))
+            n = c.stderr_text().count("an inbound file was dropped")
+            if n != 1:
+                problems.append("the K-18 line was logged %d times" % n)
+            if CANARY in c.stderr_text() or str(bad_file.get("name")) in c.stderr_text():
+                problems.append("text or file name in the log")
+            return problems, ()
+        return run
+    _guard(suite, GRP_H, "H-a R-0116: a poll file with an extra key is dropped, the message kept, one K-18 log line",
+           dropped_file("ha", dict(GOOD_FILE, extra=1)))
+    _guard(suite, GRP_H, "H-b R-0116: a poll file whose name holds a folded marker is dropped, the message kept, one K-18 log line",
+           dropped_file("hb", dict(GOOD_FILE, name=chr(0xFF1C) + "system-reminder.txt")))
+
     def strict_stamps():
         w = World(fx, "h7")
         c = w.server()
@@ -3186,6 +3397,1067 @@ def _run_l(suite, fx):
 
 
 # ---------------------------------------------------------------------------
+# O. R-0116 the marker fold and the file name rule (in-process, generated blocks)
+# ---------------------------------------------------------------------------
+
+# ai-soul src/types/peers.ts:325-340 (peerFileNameProblem), in branch order.
+DAEMON_NAME_PHRASES = (
+    "is not 1-128 code points",
+    "holds a path separator",
+    "holds ..",
+    "starts with . or -",
+    "starts or ends with white space",
+    "holds a line or paragraph separator",
+    "holds an invisible or unsafe character",
+    "is not NFC",
+    "holds a system-reminder or peer-message marker",
+)
+
+# (label, name, index into DAEMON_NAME_PHRASES): one per branch, then the order.
+NAME_REFUSALS = [
+    ("empty", "", 0),
+    ("129 code points", "a" * 125 + ".txt", 0),
+    ("not a string", 5, 0),
+    ("a slash", "a/b.txt", 1),
+    ("a backslash", "a\\b.txt", 1),
+    ("..", "a..b", 2),
+    ("a leading dot", ".x", 3),
+    ("a leading dash", "-x", 3),
+    ("a leading U+00A0", "\xa0x.txt", 4),
+    ("a trailing U+00A0", "x.txt\xa0", 4),
+    ("a leading U+3000", chr(0x3000) + "x.txt", 4),
+    ("a leading U+FEFF: white space wins over invisible", chr(0xFEFF) + "x.txt", 4),
+    ("U+2028 inside", "a" + chr(0x2028) + "b.txt", 5),
+    ("U+200B inside", "a" + chr(0x200B) + "b.txt", 6),
+    ("an NFD name", "Cafe" + chr(0x0301) + ".txt", 7),
+    ("a raw marker", "<system-reminder.txt", 8),
+    ("a folded marker", chr(0xFF1C) + "system-reminder.txt", 8),
+    ("order: a separator before a leading dot", "./x", 1),
+    ("order: '..' before a leading dot", "..x", 2),
+    ("order: a leading dot before white space", ".x ", 3),
+]
+
+NEAR_MISSES = ["system reminder (no bracket)", "<system", "<<peer", "a < b - c", "x<<y"]
+
+GOOD_FILE = {"fileId": "pf_" + "A" * 22, "name": "report.txt", "size": 12, "type": "text/plain",
+             "sha256": "0" * 64}
+
+
+def _run_o(suite, fx):
+    """R-0116 Step 1 batch, written RED first: O1-O10 failed on the missing
+    canonical names (marker_reason, file_name_reason, _valid_file) and on the
+    fold the text rule did not yet have."""
+
+    def raw_markers():
+        mod = _mod()
+        problems = []
+        for text in ("x <system-reminder y", "x </SYSTEM-REMINDER y", "x <" + chr(0x017F) + "ystem-reminder y"):
+            for fn in ("unsafe_text_reason", "marker_reason"):
+                why = getattr(mod, fn)(text)
+                if why != "contains a system-reminder tag":
+                    problems.append("%s(%r) = %r" % (fn, text, why))
+        return problems, ()
+    _guard(suite, GRP_O, "O1 raw markers keep the client phrase 'contains a system-reminder tag' (long s included)", raw_markers)
+
+    def folded_markers():
+        mod = _mod()
+        reminder, fence = "contains a system-reminder marker", "contains a peer-message fence marker"
+        problems = []
+        for text, want in ((chr(0xFF1C) + "system-reminder", reminder), ("< system_reminder", reminder),
+                           ("<system" + chr(0x2010) + "reminder", reminder),
+                           ("<s" + chr(0x0308) + "ystem-reminder", reminder),
+                           ("<<peer-message", fence), ("<< end_peer message", fence)):
+            for fn in ("unsafe_text_reason", "marker_reason"):
+                why = getattr(mod, fn)(text)
+                if why != want:
+                    problems.append("%s(%r) = %r, want %r" % (fn, text, why, want))
+        return problems, ()
+    _guard(suite, GRP_O, "O2 folded markers are refused with the daemon's folded phrases", folded_markers)
+
+    def near_misses():
+        mod = _mod()
+        problems = []
+        for text in NEAR_MISSES:
+            for fn in ("marker_reason", "unsafe_text_reason", "file_name_reason"):
+                why = getattr(mod, fn)(text)
+                if why is not None:
+                    problems.append("%s(%r) = %r" % (fn, text, why))
+        return problems, ()
+    _guard(suite, GRP_O, "O3 near misses pass the marker rule, the text rule and the name rule", near_misses)
+
+    def prepare_folded():
+        mod = _mod()
+        out, why = mod.prepare_text("note < system_reminder " + CANARY)
+        problems = []
+        if out is not None:
+            problems.append("prepare_text accepted a folded marker")
+        if why is None or CANARY in why or "system_reminder" in why:
+            problems.append("the reason is missing or echoes the text: %r" % (why,))
+        return problems, ["reason: %r" % (why,)]
+    _guard(suite, GRP_O, "O4 prepare_text refuses a folded marker; the reason holds no text", prepare_folded)
+
+    def names_accepted():
+        mod = _mod()
+        problems = []
+        accents = chr(0xDC) + "n" + chr(0xEF) + "code" + chr(0x2013) + "name.pdf"   # NFC, an en dash (Pd)
+        for name in ("report.txt", accents, "a b.txt", "a" * 124 + ".txt",
+                     "\U0001f600" * 128, "x.tar.gz", "a.b"):
+            why = mod.file_name_reason(name)
+            if why is not None:
+                problems.append("%r refused: %r" % (name[:20], why))
+        return problems, ()
+    _guard(suite, GRP_O, "O5 legal names pass: NFC accents, an en dash, a space, 128 code points", names_accepted)
+
+    def name_branches():
+        mod = _mod()
+        problems = []
+        for label, name, branch in NAME_REFUSALS:
+            why = mod.file_name_reason(name)
+            if why != DAEMON_NAME_PHRASES[branch]:
+                problems.append("%s: %r, want %r" % (label, why, DAEMON_NAME_PHRASES[branch]))
+        return problems, ["%d names" % len(NAME_REFUSALS)]
+    _guard(suite, GRP_O, "O6 one refusal per daemon branch, in the daemon's order", name_branches)
+
+    def js_space():
+        mod = _mod()
+        problems = []
+        for name in ("\x1cx.txt", "x.txt\x85"):
+            why = mod.file_name_reason(name)
+            if why != "holds an invisible or unsafe character":
+                problems.append("%r: %r" % (name, why))
+        folded = mod._spool_marker_fold("a\x1cb" + chr(0xFEFF) + "c_d-e")
+        if folded != "a\x1cbcde":
+            problems.append("the fold is not the JS \\s set: %r" % folded)
+        return problems, ()
+    _guard(suite, GRP_O, "O7 JS \\s parity: U+001C and U+0085 are invisible, not white space; U+FEFF is folded away", js_space)
+
+    def phrase_table():
+        mod = _mod()
+        seen = set()
+        for _label, name, _branch in NAME_REFUSALS:
+            seen.add(mod.file_name_reason(name))
+        problems = []
+        if seen != set(DAEMON_NAME_PHRASES):
+            problems.append("phrases differ from peerFileNameProblem: extra %r, missing %r"
+                            % (sorted(map(str, seen - set(DAEMON_NAME_PHRASES))),
+                               sorted(set(DAEMON_NAME_PHRASES) - seen)))
+        return problems, ()
+    _guard(suite, GRP_O, "O8 every name phrase is ai-soul's peerFileNameProblem phrase", phrase_table)
+
+    def valid_file():
+        mod = _mod()
+        problems = []
+        if mod._valid_file(dict(GOOD_FILE)) != GOOD_FILE:
+            problems.append("the exact object was refused")
+        for size in (0, 104857600):
+            if mod._valid_file(dict(GOOD_FILE, size=size)) is None:
+                problems.append("size %d was refused" % size)
+        missing = {k: v for k, v in GOOD_FILE.items() if k != "sha256"}
+        for label, value in (("an extra key", dict(GOOD_FILE, extra=1)), ("a missing key", missing),
+                             ("a short fileId", dict(GOOD_FILE, fileId="pf_short")),
+                             ("an ms_ fileId", dict(GOOD_FILE, fileId="ms_" + "A" * 22)),
+                             ("a leading-dot name", dict(GOOD_FILE, name=".x")),
+                             ("a marker name", dict(GOOD_FILE, name=chr(0xFF1C) + "system-reminder.txt")),
+                             ("size a bool", dict(GOOD_FILE, size=True)),
+                             ("size -1", dict(GOOD_FILE, size=-1)),
+                             ("size 1.0", dict(GOOD_FILE, size=1.0)),
+                             ("size 104857601", dict(GOOD_FILE, size=104857601)),
+                             ("a type outside the set", dict(GOOD_FILE, type="text/html")),
+                             ("a type that is a list", dict(GOOD_FILE, type=["text/plain"])),
+                             ("an uppercase sha", dict(GOOD_FILE, sha256="A" * 64)),
+                             ("a short sha", dict(GOOD_FILE, sha256="0" * 63)),
+                             ("not an object", ["x"]), ("null", None)):
+            try:
+                if mod._valid_file(value) is not None:
+                    problems.append("%s was accepted" % label)
+            except Exception as exc:          # noqa: BLE001 -- a raise is a defect here
+                problems.append("%s raised %s" % (label, type(exc).__name__))
+        return problems, ()
+    _guard(suite, GRP_O, "O9 _valid_file: the exact object and size 0 pass, every mutation is refused", valid_file)
+
+    def valid_message_file():
+        mod = _mod()
+        problems = []
+        good = dict(inbound(MSG_A), file=dict(GOOD_FILE))
+        bad = dict(inbound(MSG_A), file=dict(GOOD_FILE, sha256="A" * 64))
+        rec = mod._valid_message(dict(good), None, False)
+        if rec is None or rec.get("file") != GOOD_FILE:
+            problems.append("non-strict dropped a valid file: %r" % (rec,))
+        rec = mod._valid_message(dict(bad), None, False)
+        if rec is None or "file" in rec or rec.get("text") != "hi":
+            problems.append("non-strict did not keep the message without its bad file: %r" % (rec,))
+        rec = mod._valid_message(dict(good), MSG_A, True)
+        if rec is None or rec.get("file") != GOOD_FILE:
+            problems.append("strict refused a valid file: %r" % (rec,))
+        if mod._valid_message(dict(bad), MSG_A, True) is not None:
+            problems.append("strict kept a record with a bad file")
+        if mod._valid_message(dict(inbound(MSG_A), file=None), MSG_A, True) is not None:
+            problems.append("strict kept a record with file null")
+        if mod._valid_message(dict(good, extra=1), MSG_A, True) is not None:
+            problems.append("strict accepted an unknown key")
+        rec = mod._valid_message(inbound(MSG_A), MSG_A, True)
+        if rec is None or "file" in rec:
+            problems.append("strict without a file: %r" % (rec,))
+        return problems, ()
+    _guard(suite, GRP_O, "O10 _valid_message: non-strict drops only a bad file, strict refuses the record whole", valid_message_file)
+
+
+# ---------------------------------------------------------------------------
+# P / Q. R-0116 sending and fetching a file (written RED first in Step 3: the
+# server had no `file` parameter, no `fetch` function and no file transfer)
+# ---------------------------------------------------------------------------
+
+def _ready(w, **env):
+    """The server of `w`, registered, and a keyed peer `other` (project '')."""
+    c = w.server(**env)
+    other = w.other(project="") if w.hub.new else w.other()
+    if not registered(w, c):
+        raise AssertionError("the server did not register")
+    return c, other
+
+
+def address_of(c):
+    """The session's address at the hub: name, or name:project (a real cwd
+    under this repo derives the project from the git toplevel)."""
+    info = c.info()
+    return info["name"] + (":" + info["project"] if info.get("project") else "")
+
+
+def _receive_file(w, c, other, data, name, text="a file for you"):
+    """`other` sends this session a file; (msgId, meta) once it is spooled."""
+    mid, meta, status = peer_send_file(other, address_of(c), text, data, name)
+    if mid is None:
+        raise AssertionError("the peer could not send a file (HTTP %r)" % (status,))
+    if not wait_for(lambda: os.path.exists(spool_json_path(w, mid))):
+        raise AssertionError("the file message never reached the spool")
+    return mid, meta
+
+
+def _box(w, *parts):
+    return os.path.join(w.cwd, ".claude", "messagebox", *parts)
+
+
+def _mkbox(w, mid):
+    """The fetch directories made ahead of the server, private as it makes them."""
+    claude = os.path.join(w.cwd, ".claude")
+    os.makedirs(claude, exist_ok=True)
+    for path in (_box(w), _box(w, mid)):
+        if not os.path.isdir(path):
+            os.mkdir(path, 0o700)
+        os.chmod(path, 0o700)
+    return _box(w, mid)
+
+
+def _listing(path):
+    try:
+        return sorted(os.listdir(path))
+    except OSError:
+        return []
+
+
+def _call_async(c, function, params):
+    """Write one tools/call without waiting; MbClient.rpc drops its answer later."""
+    c._id += 1
+    c.write({"jsonrpc": "2.0", "id": c._id, "method": "tools/call",
+             "params": {"name": TOOL, "arguments": {"function": function, "params": params}}})
+
+
+def _run_p(suite, fx):
+    def send_with_file():
+        w = World(fx, "p1", files=True)
+        c, other = _ready(w)
+        name = "rapport " + chr(0xE9) + ".txt"
+        data = b"hello file\n"
+        path = local_file(w, name, data)
+        is_error, text, d = c.call("send", {"to": "other", "text": "see the file", "file": path})
+        if is_error:
+            return ["send with file: %r" % text[-160:]], ()
+        problems = []
+        ups = w.hub.uploads()
+        owner = _owner(w)
+        from urllib.parse import quote
+        if len(ups) != 1:
+            return ["%d upload requests" % len(ups)], ()
+        headers, body, status = ups[0]
+        want = {"Content-Length": str(len(data)), "X-Peer-Id": owner["peerId"],
+                "X-Peer-Instance-Key": owner["instanceKey"], "X-Upload-Name": quote(name, safe="")}
+        got = {k: headers.get(k) for k in want}
+        if got != want or body != data or status != 200:
+            problems.append("upload %r, %d bytes, status %r" % (got, len(body), status))
+        sent = w.hub.bodies("send")[-1]
+        f = d.get("file") or {}
+        if sent.get("fileId") is None or sent.get("fileId") != f.get("fileId"):
+            problems.append("send body fileId %r, result %r" % (sent.get("fileId"), f))
+        if {k: f.get(k) for k in ("name", "size", "type")} != {"name": name, "size": len(data), "type": "text/plain"} \
+                or set(f) != {"fileId", "name", "size", "type"}:
+            problems.append("result file %r" % (f,))
+        polled = [m for m in other.poll()["messages"] if m.get("file")]
+        if not polled or polled[0]["file"]["sha256"] != hashlib.sha256(data).hexdigest() \
+                or polled[0]["file"]["name"] != name:
+            problems.append("the peer polled %r" % (polled,))
+        return problems, ()
+    _guard(suite, GRP_P, "P1 send with file: the exact upload head, the bytes, then send with fileId; the peer polls the file", send_with_file)
+
+    def reply_with_file():
+        w = World(fx, "p2", files=True)
+        c, other = _ready(w)
+        mid = other.send(c.info()["name"], "send me the log")[1]["msgId"]
+        if not wait_for(lambda: os.path.exists(spool_json_path(w, mid))):
+            return ["the question never reached the spool"], ()
+        path = local_file(w, "log.txt", b"the log\n")
+        is_error, text, d = c.call("reply", {"msg_id": mid, "text": "here", "file": path})
+        problems = []
+        if is_error or d.get("acked") is not True:
+            return ["reply with file: %r" % text[-160:]], ()
+        sent = w.hub.bodies("send")[-1]
+        if sent.get("replyTo") != mid or not sent.get("fileId") or "to" in sent:
+            problems.append("send body %r" % ({k: v for k, v in sent.items() if k != "instanceKey"},))
+        polled = [m for m in other.poll()["messages"] if m.get("replyTo") == mid]
+        if not polled or (polled[0].get("file") or {}).get("name") != "log.txt":
+            problems.append("the peer polled %r" % (polled,))
+        return problems, ()
+    _guard(suite, GRP_P, "P2 reply with file: replyTo and fileId, acked", reply_with_file)
+
+    def nfd_name():
+        w = World(fx, "p3", files=True)
+        c, _other = _ready(w)
+        nfd = "Cafe" + chr(0x0301) + ".txt"
+        nfc = unicodedata.normalize("NFC", nfd)
+        path = local_file(w, nfd, b"x")
+        is_error, text, d = c.call("send", {"to": "other", "text": "nfd", "file": path})
+        if is_error:
+            return ["send: %r" % text[-160:]], ()
+        from urllib.parse import unquote
+        sent_name = unquote((w.hub.uploads() or [({}, b"", 0)])[-1][0].get("X-Upload-Name", ""))
+        problems = []
+        if sent_name != nfc or (d.get("file") or {}).get("name") != nfc:
+            problems.append("uploaded as %r, result %r" % (sent_name, d.get("file")))
+        return problems, ()
+    _guard(suite, GRP_P, "P3 an NFD file name on disk is uploaded as its NFC form", nfd_name)
+
+    def empty_file():
+        w = World(fx, "p4", files=True)
+        c, _other = _ready(w)
+        path = local_file(w, "empty.txt", b"")
+        is_error, text, d = c.call("send", {"to": "other", "text": "nothing inside", "file": path})
+        problems = []
+        if is_error or (d.get("file") or {}).get("size") != 0:
+            return ["send of a 0-byte file: %r" % text[-160:]], ()
+        ups = w.hub.uploads()
+        if not ups or ups[-1][0].get("Content-Length") != "0" or not w.hub.bodies("send")[-1].get("fileId"):
+            problems.append("upload %r" % (ups[-1:],))
+        return problems, ()
+    _guard(suite, GRP_P, "P4 a 0-byte file uploads and sends", empty_file)
+
+    def local_refusals():
+        w = World(fx, "p5", files=True)
+        c, _other = _ready(w)
+        secret = local_file(w, "secret.txt", CANARY.encode())
+        link = os.path.join(w.dir, "files", "link.txt")
+        os.symlink(secret, link)
+        fifo = os.path.join(w.dir, "files", "pipe")
+        os.mkfifo(fifo, 0o600)
+        sparse = os.path.join(w.dir, "files", "huge.bin")
+        with open(sparse, "wb") as fh:
+            fh.truncate(104857601)
+        hidden = local_file(w, ".hidden", CANARY.encode())
+        sends = w.hub.count("send")
+        problems = []
+        for label, path, code in (("a relative path", "files/secret.txt", "invalid_params"),
+                                  ("a missing file", os.path.join(w.dir, "nope.txt"), "file_refused"),
+                                  ("a symlink", link, "file_refused"),
+                                  ("a directory", os.path.join(w.dir, "files"), "file_refused"),
+                                  ("a FIFO", fifo, "file_refused"),
+                                  ("a sparse 104857601-byte file", sparse, "file_too_large"),
+                                  ("a leading-dot name", hidden, "file_refused")):
+            is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path}, timeout=10)
+            if is_error is not True or _err_code(d) != code:
+                problems.append("%s: %r %r" % (label, _err_code(d), text[-120:]))
+        if w.hub.count("upload") or w.hub.count("send") != sends:
+            problems.append("a locally refused file reached the hub")
+        if CANARY in c.stdout_text() or CANARY in c.stderr_text():
+            problems.append("file content in the output")
+        return problems, ()
+    _guard(suite, GRP_P, "P5 local refusals before the network: relative, missing, symlink, directory, FIFO, too large, leading dot", local_refusals)
+
+    def feature_gate():
+        problems = []
+        for label, kw in (("a new hub without files", {"new": True}), ("an old hub", {})):
+            w = World(fx, "p6", **kw)
+            c, other = _ready(w)
+            mid = other.send(c.info()["name"], "a question")[1]["msgId"]
+            if not wait_for(lambda: os.path.exists(spool_json_path(w, mid))):
+                problems.append("%s: the question never arrived" % label)
+                continue
+            path = local_file(w, "a.txt", b"a")
+            for fn, params in (("send", {"to": "other", "text": "x", "file": path}),
+                               ("reply", {"msg_id": mid, "text": "x", "file": path}),
+                               ("fetch", {"msg_id": mid})):
+                is_error, text, d = c.call(fn, params)
+                if is_error is not True or _err_code(d) != "files_unsupported":
+                    problems.append("%s, %s: %r %r" % (label, fn, _err_code(d), text[-100:]))
+            if w.hub.count("upload") or w.hub.count("get"):
+                problems.append("%s: a file route was called" % label)
+            is_error, text, _d = c.call("send", {"to": "other", "text": "no file"})
+            if is_error:
+                problems.append("%s: a plain send failed: %r" % (label, text[-100:]))
+        return problems, ()
+    _guard(suite, GRP_P, "P6 the feature gate: without files, send/reply with file and fetch are files_unsupported, nothing sent", feature_gate)
+
+    def upload_status_map():
+        w = World(fx, "p7", files=True)
+        c, _other = _ready(w)
+        path = local_file(w, "a.txt", b"some bytes")
+        problems = []
+        for status, retry, code in ((400, None, "file_refused"), (411, None, "file_refused"),
+                                    (413, None, "file_too_large"), (429, 7, "hub_busy"),
+                                    (404, None, "not_found")):
+            w.hub.fault("upload", "status", status=status, retry_after=retry)
+            sends, regs = w.hub.count("send"), w.hub.count("register")
+            is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+            if is_error is not True or _err_code(d) != code:
+                problems.append("upload %d: %r %r" % (status, _err_code(d), text[-100:]))
+            if w.hub.count("send") != sends:
+                problems.append("upload %d: a send followed the refused upload" % status)
+            if status == 404:
+                time.sleep(0.5)
+                if w.hub.count("register") != regs:
+                    problems.append("an upload 404 forced a re-register")
+        w.hub.fault("upload", "status", status=409, refusal="superseded")
+        is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+        if is_error is not True or _err_code(d) != "superseded":
+            problems.append("upload 409 superseded: %r" % (_err_code(d),))
+        if not wait_for(lambda: c.info()["hub"].get("stopped") == "superseded", 3):
+            problems.append("superseded on upload was not terminal: %r" % (c.info()["hub"],))
+        return problems, ()
+    _guard(suite, GRP_P, "P7 the upload status map: 400/411, 413, 429, 404 (no re-register), 409 superseded (terminal); never a send after", upload_status_map)
+
+    def upload_redirect():
+        w = World(fx, "p8", files=True)
+        c, _other = _ready(w)
+        elsewhere = SH.StubHub().start()
+        try:
+            w.hub.fault("upload", "redirect", target=elsewhere.url + "/peers/files/upload")
+            sends = w.hub.count("send")
+            path = local_file(w, "a.txt", b"a")
+            is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+            problems = []
+            if is_error is not True or _err_code(d) != "hub_error":
+                problems.append("a redirected upload: %r %r" % (_err_code(d), text[-100:]))
+            if w.hub.count("upload") != 1:
+                problems.append("%d upload requests, want the one that was redirected" % w.hub.count("upload"))
+            if elsewhere.requests:
+                problems.append("the redirect target was dialled")
+            if w.hub.count("send") != sends:
+                problems.append("a send followed the redirect")
+            if w.token in c.stdout_text() or w.token in c.stderr_text():
+                problems.append("the token is in the output")
+            return problems, ()
+        finally:
+            elsewhere.stop()
+    _guard(suite, GRP_P, "P8 a 302 on upload is not followed; the token in no output", upload_redirect)
+
+    def bad_upload_answer():
+        w = World(fx, "p9", files=True)
+        c, _other = _ready(w)
+        data = b"answer check"
+        path = local_file(w, "a.txt", data)
+        meta = {"fileId": "pf_" + "Z" * 22, "name": "a.txt", "size": len(data), "type": "text/plain",
+                "sha256": hashlib.sha256(data).hexdigest()}
+        problems = []
+        for label, body in (("a wrong sha", json.dumps(dict(meta, sha256="0" * 64)).encode()),
+                            ("a wrong size", json.dumps(dict(meta, size=len(data) + 1)).encode()),
+                            ("not JSON", b"<html>")):
+            w.hub.fault("upload", "raw", body=body, status=200)
+            sends = w.hub.count("send")
+            is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+            if is_error is not True or _err_code(d) != "hub_error":
+                problems.append("%s: %r %r" % (label, _err_code(d), text[-100:]))
+            if w.hub.count("send") != sends:
+                problems.append("%s: a send followed" % label)
+        return problems, ()
+    _guard(suite, GRP_P, "P9 a malformed upload answer (sha, size, not JSON) is hub_error and nothing is sent", bad_upload_answer)
+
+    def shrinking_file():
+        mod = _mod()
+        hub = SH.StubHub(new=True, files=True).start()
+        fd = None
+        try:
+            peer = Peer(hub, "p", "h", project="")
+            tok = _write(os.path.join(fx.base, "p10-token"), hub.token + "\n")
+            path = os.path.join(fx.base, "p10-shrinks.bin")
+            with open(path, "wb") as fh:
+                fh.write(os.urandom(262144))
+            fd = os.open(path, os.O_RDONLY)
+            size = os.fstat(fd).st_size
+            os.truncate(path, 1000)
+            client = mod.HubClient(hub.url, tok)
+            problems = []
+            try:
+                client.upload("/peers/files/upload", fd, size, "t.txt",
+                              {"X-Peer-Id": peer.peer_id, "X-Peer-Instance-Key": peer.key}, 30.0)
+                problems.append("a file that shrank after fstat was uploaded")
+            except mod.LocalFileError as exc:
+                if exc.code != "file_changed":
+                    problems.append("code %r" % exc.code)
+            wait_for(lambda: hub.uploads() and hub.uploads()[-1][2] is not None, 5)
+            ups = hub.uploads()
+            if not ups or len(ups[-1][1]) >= size or ups[-1][2] == 200:
+                problems.append("the stub recorded %r" % ([(len(u[1]), u[2]) for u in ups],))
+            return problems, ()
+        finally:
+            if fd is not None:
+                os.close(fd)
+            hub.stop()
+    _guard(suite, GRP_P, "P10 in-process: a file truncated after fstat is file_changed; the stub records a short body", shrinking_file)
+
+    def early_refusal():
+        w = World(fx, "p11", files=True)
+        c, _other = _ready(w)
+        path = local_file(w, "big.bin", os.urandom(8 * 1024 * 1024))
+        w.hub.fault("upload", "early", status=413)
+        sends = w.hub.count("send")
+        is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path}, timeout=60)
+        problems = []
+        if is_error is not True or _err_code(d) != "file_too_large":
+            problems.append("an early 413: %r %r" % (_err_code(d), text[-100:]))
+        if w.hub.count("send") != sends:
+            problems.append("a send followed")
+        return problems, ()
+    _guard(suite, GRP_P, "P11 an early 413 before the body is read (lingering close) is file_too_large, not unreachable", early_refusal)
+
+    def transfer_cap():
+        w = World(fx, "p12", files=True, real_cwd=True)
+        c, other = _ready(w)
+        m1, _meta1 = _receive_file(w, c, other, b"first file", "one.txt")
+        m2, _meta2 = _receive_file(w, c, other, b"second file", "two.txt")
+        w.hub.fault("get", "stall", count=2, after=0, seconds=4)
+        for mid in (m1, m2):
+            _call_async(c, "fetch", {"msg_id": mid})
+        problems = []
+        if not wait_for(lambda: w.hub.count("get") >= 2, 5):
+            return ["the two fetches did not reach the hub"], ()
+        path = local_file(w, "a.txt", b"a")
+        ups = w.hub.count("upload")
+        is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+        if is_error is not True or _err_code(d) != "transfer_busy":
+            problems.append("a third transfer: %r %r" % (_err_code(d), text[-100:]))
+        if w.hub.count("upload") != ups:
+            problems.append("the third transfer reached the hub")
+        time.sleep(4.5)
+        is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+        if is_error:
+            problems.append("after the stalls a send with file failed: %r" % text[-100:])
+        return problems, ()
+    _guard(suite, GRP_P, "P12 at most two transfers: a third is transfer_busy with no request; it works once they end", transfer_cap)
+
+    # P13-P16: the code-mode security review's fix round (F17, F9, G1, F18),
+    # written RED first against the green R-0116 server.
+    def in_process_hub(label):
+        """(module, stub hub, keyed peer, token file) for an in-process HubClient row."""
+        mod = _mod()
+        hub = SH.StubHub(new=True, files=True).start()
+        peer = Peer(hub, "p", "h", project="")
+        tok = _write(os.path.join(fx.base, label + "-token"), hub.token + "\n")
+        return mod, hub, peer, tok
+
+    def cut_then_ok():
+        mod, hub, peer, tok = in_process_hub("p13")
+        fd = None
+        try:
+            path = os.path.join(fx.base, "p13.bin")
+            with open(path, "wb") as fh:
+                fh.write(os.urandom(4 * 65536))
+            fd = os.open(path, os.O_RDONLY)
+            hub.fault("upload", "early", status=200)
+
+            class Cut(mod.HubClient):
+                """The second body chunk meets a reset (the head is send #1)."""
+                def _connection(self, timeout):
+                    conn, prefix = mod.HubClient._connection(self, timeout)
+                    real, calls = conn.send, [0]
+
+                    def send(data):
+                        calls[0] += 1
+                        if calls[0] >= 3:
+                            raise BrokenPipeError("cut")
+                        return real(data)
+                    conn.send = send
+                    return conn, prefix
+            client = Cut(hub.url, tok)
+            try:
+                got = client.upload("/peers/files/upload", fd, 4 * 65536, "t.bin",
+                                    {"X-Peer-Id": peer.peer_id, "X-Peer-Instance-Key": peer.key}, 30.0)
+                return ["a 2xx after a cut body was accepted: %r" % (got,)], ()
+            except mod.HubError as exc:
+                if exc.kind != "bad_response":
+                    return ["a 2xx after a cut body: kind %r" % exc.kind], ()
+            return [], ()
+        finally:
+            if fd is not None:
+                os.close(fd)
+            hub.stop()
+    _guard(suite, GRP_P, "P13 in-process: a 2xx answer after a reset cut the body is bad_response, never the partial digest (F17)", cut_then_ok)
+
+    def upload_answer_drip():
+        w = World(fx, "p14", files=True)
+        c, _other = _ready(w, MESSAGEBOX_FILE_DEADLINE_MS_FOR_TEST="500")
+        path = local_file(w, "a.txt", b"drip")
+        w.hub.fault("upload", "drip", interval=0.1, seconds=4)
+        sends = w.hub.count("send")
+        t0 = time.time()
+        is_error, text, d = c.call("send", {"to": "other", "text": "x", "file": path})
+        took = time.time() - t0
+        problems = []
+        if is_error is not True or _err_code(d) != "deadline":
+            problems.append("a dripped upload answer: %r %r" % (_err_code(d), text[-100:]))
+        if took > 2.5:
+            problems.append("the deadline did not cut the dripped answer (%.1f s)" % took)
+        if w.hub.count("send") != sends:
+            problems.append("a send followed")
+        return problems, ()
+    _guard(suite, GRP_P, "P14 an upload answer dripped a byte at a time (head included) is cut at the 500 ms deadline (F9)", upload_answer_drip)
+
+    def unreadable_upload():
+        mod, hub, peer, tok = in_process_hub("p15")
+        fd = os.open(fx.base, os.O_RDONLY)          # a directory: os.read fails EISDIR
+        try:
+            client = mod.HubClient(hub.url, tok)
+            try:
+                client.upload("/peers/files/upload", fd, 10, "t.bin",
+                              {"X-Peer-Id": peer.peer_id, "X-Peer-Instance-Key": peer.key}, 30.0)
+                return ["an unreadable descriptor was uploaded"], ()
+            except mod.LocalFileError as exc:
+                if exc.code != "file_refused" or fx.base in exc.message:
+                    return ["code %r message %r" % (exc.code, exc.message)], ()
+            return [], ()
+        finally:
+            os.close(fd)
+            hub.stop()
+    _guard(suite, GRP_P, "P15 in-process: a local read error during upload is LocalFileError file_refused, no path (G1)", unreadable_upload)
+
+    def non_ascii_hub():
+        mod, hub, peer, tok = in_process_hub("p16")
+        path = os.path.join(fx.base, "p16.bin")
+        with open(path, "wb") as fh:
+            fh.write(b"abc")
+        fd = os.open(path, os.O_RDONLY)
+        sink = os.open(os.path.join(fx.base, "p16.sink"), os.O_WRONLY | os.O_CREAT, 0o600)
+        problems = []
+        try:
+            client = mod.HubClient(hub.url + "/h" + chr(0xFC) + "b", tok)
+            for label, call in (
+                    ("upload", lambda: client.upload("/peers/files/upload", fd, 3, "t.bin",
+                                                     {"X-Peer-Id": peer.peer_id}, 30.0)),
+                    ("download", lambda: client.download("/peers/files/get", {"peerId": peer.peer_id,
+                                                                               "msgId": MSG_A}, 3, sink, 30.0))):
+                try:
+                    call()
+                    problems.append("%s: no error" % label)
+                except mod.HubError as exc:
+                    if exc.kind != "unreachable":
+                        problems.append("%s: kind %r" % (label, exc.kind))
+                except Exception as exc:  # noqa: BLE001 -- the row measures exactly this
+                    problems.append("%s: %s escaped" % (label, type(exc).__name__))
+            return problems, ()
+        finally:
+            os.close(fd)
+            os.close(sink)
+            hub.stop()
+    _guard(suite, GRP_P, "P16 in-process: a non-ASCII hub path is HubError unreachable on upload and download, nothing escapes (F18)", non_ascii_hub)
+
+
+def _run_q(suite, fx):
+    def fetch_one():
+        w = World(fx, "q1", files=True, real_cwd=True)
+        c, other = _ready(w)
+        data = b"payload " + CANARY.encode()
+        mid, meta = _receive_file(w, c, other, data, "data.txt")
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error:
+            return ["fetch: %r" % text[-160:]], ()
+        problems = []
+        target = _box(w, mid, "data.txt")
+        if d.get("path") != target or d.get("size") != len(data) or d.get("type") != meta["type"] \
+                or d.get("existing") is not False or d.get("msgId") != mid:
+            problems.append("answer %r" % (d,))
+        try:
+            with open(target, "rb") as fh:
+                if fh.read() != data:
+                    problems.append("the bytes differ")
+            if stat.S_IMODE(os.lstat(target).st_mode) != 0o600:
+                problems.append("file mode %o" % stat.S_IMODE(os.lstat(target).st_mode))
+        except OSError as exc:
+            problems.append("no target: %s" % exc.__class__.__name__)
+        for path in (_box(w), _box(w, mid)):
+            if os.path.isdir(path) and stat.S_IMODE(os.lstat(path).st_mode) != 0o700:
+                problems.append("%s mode %o" % (os.path.basename(path), stat.S_IMODE(os.lstat(path).st_mode)))
+        if CANARY in text or CANARY in json.dumps(d):
+            problems.append("the content is in the answer")
+        owner = _owner(w)
+        bodies = w.hub.bodies("get")
+        if bodies[-1:] != [{"peerId": owner["peerId"], "msgId": mid, "instanceKey": owner["instanceKey"]}]:
+            problems.append("get body %r" % (bodies[-1:],))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q1 fetch writes <cwd>/.claude/messagebox/<msgId>/<name> 0600 in 0700 dirs; path/size/type, no content; the exact get body", fetch_one)
+
+    def fetch_twice():
+        w = World(fx, "q2", files=True, real_cwd=True)
+        c, other = _ready(w)
+        mid, _meta = _receive_file(w, c, other, b"twice", "t.txt")
+        first = c.call("fetch", {"msg_id": mid})
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        problems = []
+        if first[0] or is_error or d.get("existing") is not True or d.get("path") != _box(w, mid, "t.txt"):
+            problems.append("second fetch: %r / %r" % (first[1][-80:], text[-120:]))
+        if _listing(_box(w, mid)) != ["t.txt"]:
+            problems.append("the directory holds %r" % (_listing(_box(w, mid)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q2 a second fetch answers existing: true and leaves no .part", fetch_twice)
+
+    def different_file_there():
+        w = World(fx, "q3", files=True, real_cwd=True)
+        c, other = _ready(w)
+        m1, _a = _receive_file(w, c, other, b"abcdef", "x.txt")
+        m2, _b = _receive_file(w, c, other, b"uvwxyz", "y.txt")
+        problems = []
+        other_size = os.path.join(_mkbox(w, m1), "x.txt")
+        _write(other_size, "a longer file of another size", 0o000)   # never read (K-15)
+        same_size = os.path.join(_mkbox(w, m2), "y.txt")
+        _write(same_size, "zzzzzz")
+        for mid, path, before in ((m1, other_size, b"a longer file of another size"), (m2, same_size, b"zzzzzz")):
+            is_error, text, d = c.call("fetch", {"msg_id": mid})
+            if is_error is not True or _err_code(d) != "file_exists":
+                problems.append("%s: %r %r" % (os.path.basename(path), _err_code(d), text[-100:]))
+            os.chmod(path, 0o600)
+            with open(path, "rb") as fh:
+                if fh.read() != before:
+                    problems.append("%s was changed" % os.path.basename(path))
+            if _listing(os.path.dirname(path)) != [os.path.basename(path)]:
+                problems.append("left behind: %r" % (_listing(os.path.dirname(path)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q3 a different file at the target is file_exists and untouched (another size unread, the same size hashed)", different_file_there)
+
+    def leftover_part():
+        w = World(fx, "q4", files=True, real_cwd=True)
+        c, other = _ready(w)
+        mid, _meta = _receive_file(w, c, other, b"fresh", "p.txt")
+        part = os.path.join(_mkbox(w, mid), "p.txt.part")
+        _write(part, "old")
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        problems = []
+        if is_error is not True or _err_code(d) != "file_refused":
+            problems.append("fetch over a leftover .part: %r %r" % (_err_code(d), text[-100:]))
+        with open(part) as fh:
+            if fh.read() != "old":
+                problems.append("the .part was reused")
+        if os.path.lexists(_box(w, mid, "p.txt")):
+            problems.append("the target was written")
+        return problems, ()
+    _guard(suite, GRP_Q, "Q4 a leftover .part is refused, never reused, left untouched", leftover_part)
+
+    def unsafe_dirs():
+        w = World(fx, "q5", files=True, real_cwd=True)
+        c, other = _ready(w)
+        mids = [_receive_file(w, c, other, b"x%d" % i, "f%d.txt" % i)[0] for i in range(3)]
+        outside = os.path.join(w.dir, "outside")
+        os.mkdir(outside, 0o700)
+        os.makedirs(os.path.join(w.cwd, ".claude"), exist_ok=True)
+        problems = []
+        os.symlink(outside, _box(w))
+        is_error, _t, d = c.call("fetch", {"msg_id": mids[0]})
+        if is_error is not True or _listing(outside):
+            problems.append("a symlinked messagebox: %r, outside %r" % (_err_code(d), _listing(outside)))
+        os.unlink(_box(w))
+        os.mkdir(_box(w), 0o700)
+        os.chmod(_box(w), 0o700)
+        os.symlink(outside, _box(w, mids[1]))
+        is_error, _t, d = c.call("fetch", {"msg_id": mids[1]})
+        if is_error is not True or _listing(outside):
+            problems.append("a symlinked <msgId>: %r, outside %r" % (_err_code(d), _listing(outside)))
+        os.chmod(_box(w), 0o750)
+        is_error, _t, d = c.call("fetch", {"msg_id": mids[2]})
+        if is_error is not True or os.path.lexists(_box(w, mids[2], "f2.txt")):
+            problems.append("a group-readable messagebox: %r" % (_err_code(d),))
+        if w.hub.count("get"):
+            problems.append("a get was made through an unsafe directory")
+        os.chmod(_box(w), 0o700)
+        # the control: the same fetch through a private directory works
+        is_error, text, d = c.call("fetch", {"msg_id": mids[2]})
+        if is_error or not os.path.exists(_box(w, mids[2], "f2.txt")):
+            problems.append("control: fetch through a private messagebox failed: %r" % text[-120:])
+        return problems, ()
+    _guard(suite, GRP_Q, "Q5 a symlinked messagebox or <msgId>, or group bits on messagebox, are refused; nothing written through", unsafe_dirs)
+
+    def tampered():
+        w = World(fx, "q6", files=True, real_cwd=True)
+        c, other = _ready(w)
+        data = b"tamper target bytes"
+        problems = []
+        for label, kw in (("another sha header", {"sha": "0" * 64}),
+                          ("a short body", {"body": data[:-1]}),
+                          ("a Content-Length off the frame", {"length": len(data) + 1, "body": data + b"x"})):
+            mid, _meta = _receive_file(w, c, other, data, "t.txt")
+            w.hub.fault("get", "tamper", **kw)
+            gets = w.hub.count("get")
+            is_error, text, d = c.call("fetch", {"msg_id": mid})
+            if is_error is not True or _err_code(d) not in ("download_refused", "hub_error"):
+                problems.append("%s: %r %r" % (label, _err_code(d), text[-100:]))
+            if w.hub.count("get") != gets + 1:
+                problems.append("%s: the get was not made" % label)
+            if _listing(_box(w, mid)):
+                problems.append("%s: left %r" % (label, _listing(_box(w, mid))))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q6 a tampered get (sha header, short body, Content-Length) is refused with no .part and no target left", tampered)
+
+    def fetch_refusals():
+        w = World(fx, "q7", files=True, real_cwd=True)
+        c, other = _ready(w)
+        plain = other.send(address_of(c), "no file here")[1]["msgId"]
+        wait_for(lambda: os.path.exists(spool_json_path(w, plain)))
+        problems = []
+        for label, mid, code in (("a message without a file", plain, "no_file"),
+                                 ("an unknown message", MSG_A, "unknown_message"),
+                                 ("a bad id", "ms_x", "invalid_params")):
+            is_error, text, d = c.call("fetch", {"msg_id": mid})
+            if is_error is not True or _err_code(d) != code:
+                problems.append("%s: %r %r" % (label, _err_code(d), text[-100:]))
+        for label, cwd in (("an empty cwd", ""), ("a relative cwd", "rel/dir")):
+            w2 = World(fx, "q7c", files=True, cwd=cwd)
+            try:
+                c2, other2 = _ready(w2)
+                mid, _meta = _receive_file(w2, c2, other2, b"x", "x.txt")
+            except AssertionError as exc:
+                problems.append("%s: %s" % (label, exc))
+                continue
+            is_error, text, d = c2.call("fetch", {"msg_id": mid})
+            if is_error is not True or _err_code(d) != "cwd_unusable":
+                problems.append("%s: %r %r" % (label, _err_code(d), text[-100:]))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q7 no_file, unknown_message, invalid_params, and cwd_unusable for an empty or relative session cwd", fetch_refusals)
+
+    def get_status_map():
+        w = World(fx, "q8", files=True, real_cwd=True)
+        c, other = _ready(w)
+        mid, _meta = _receive_file(w, c, other, b"status", "s.txt")
+        problems = []
+        regs = w.hub.count("register")
+        w.hub.fault("get", "status", status=404)
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error is not True or _err_code(d) != "file_unavailable":
+            problems.append("get 404: %r %r" % (_err_code(d), text[-100:]))
+        time.sleep(0.5)
+        if w.hub.count("register") != regs:
+            problems.append("a get 404 forced a re-register")
+        w.hub.fault("get", "status", status=429, retry_after=3)
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error is not True or _err_code(d) != "hub_busy":
+            problems.append("get 429: %r" % (_err_code(d),))
+        w.hub.fault("get", "status", status=409, refusal="superseded")
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error is not True or _err_code(d) != "superseded":
+            problems.append("get 409 superseded: %r" % (_err_code(d),))
+        if not wait_for(lambda: c.info()["hub"].get("stopped") == "superseded", 3):
+            problems.append("superseded on get was not terminal")
+        if _listing(_box(w, mid)):
+            problems.append("left %r" % (_listing(_box(w, mid)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q8 get 404 is file_unavailable (no re-register), 429 hub_busy, 409 superseded terminal", get_status_map)
+
+    def name_too_long():
+        w = World(fx, "q9", files=True, real_cwd=True)
+        c, other = _ready(w)
+        name = chr(0x1F600) * 128                  # legal for the daemon, 512 bytes of UTF-8
+        mid, _meta = _receive_file(w, c, other, b"smile", name)
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        problems = []
+        if is_error is not True or _err_code(d) != "file_refused":
+            problems.append("fetch: %r %r" % (_err_code(d), text[-100:]))
+        if _listing(_box(w, mid)):
+            problems.append("left %r" % (_listing(_box(w, mid)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q9 a 128 x U+1F600 name is file_refused (too long for the file system), nothing left", name_too_long)
+
+    def no_ack():
+        w = World(fx, "q10", files=True, real_cwd=True)
+        c, other = _ready(w)
+        mid, _meta = _receive_file(w, c, other, b"quiet", "q.txt")
+        time.sleep(0.6)
+        state = w.hub.message_state(mid)
+        names = [n for n in spool_files(w) if n.startswith(mid)]
+        is_error, text, _d = c.call("fetch", {"msg_id": mid})
+        problems = []
+        if is_error:
+            return ["fetch: %r" % text[-120:]], ()
+        time.sleep(0.6)
+        if w.hub.message_state(mid) != state:
+            problems.append("the hub state moved: %r -> %r" % (state, w.hub.message_state(mid)))
+        if [n for n in spool_files(w) if n.startswith(mid)] != names:
+            problems.append("the spool changed: %r -> %r" % (names, spool_files(w)))
+        reads = [a for b in w.hub.bodies("poll") for a in b.get("acks", [])
+                 if a["msgId"] == mid and a["state"] == "read"]
+        if reads:
+            problems.append("a read ack was sent")
+        return problems, ()
+    _guard(suite, GRP_Q, "Q10 fetch sends no ack and leaves the spool state unchanged", no_ack)
+
+    def deadline():
+        w = World(fx, "q11", files=True, real_cwd=True)
+        c, other = _ready(w, MESSAGEBOX_FILE_DEADLINE_MS_FOR_TEST="500")
+        mid, _meta = _receive_file(w, c, other, b"slow bytes", "slow.txt")
+        w.hub.fault("get", "stall", after=1, seconds=3)
+        t0 = time.time()
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        took = time.time() - t0
+        problems = []
+        if is_error is not True or _err_code(d) != "deadline":
+            problems.append("a stalled get: %r %r" % (_err_code(d), text[-100:]))
+        if took > 2.5:
+            problems.append("the deadline did not cut the transfer (%.1f s)" % took)
+        if _listing(_box(w, mid)):
+            problems.append("left %r" % (_listing(_box(w, mid)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q11 a stalled get under MESSAGEBOX_FILE_DEADLINE_MS_FOR_TEST=500 is deadline, the .part removed", deadline)
+
+    # Q12-Q18: the code-mode security review's fix round (F9, F3, F4, F6, F15,
+    # G1, F8), written RED first against the green R-0116 server.
+    def get_drip():
+        w = World(fx, "q12", files=True, real_cwd=True)
+        c, other = _ready(w, MESSAGEBOX_FILE_DEADLINE_MS_FOR_TEST="500")
+        mid, _meta = _receive_file(w, c, other, b"d" * 200, "drip.txt")
+        w.hub.fault("get", "drip", interval=0.1, seconds=4)
+        t0 = time.time()
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        took = time.time() - t0
+        problems = []
+        if is_error is not True or _err_code(d) != "deadline":
+            problems.append("a dripped get: %r %r" % (_err_code(d), text[-100:]))
+        if took > 2.5:
+            problems.append("the deadline did not cut the drip (%.1f s)" % took)
+        if _listing(_box(w, mid)):
+            problems.append("left %r" % (_listing(_box(w, mid)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q12 a get body dripped a byte at a time is cut at the 500 ms deadline, the .part removed (F9)", get_drip)
+
+    def get_head_rules():
+        w = World(fx, "q13", files=True, real_cwd=True)
+        c, other = _ready(w)
+        data = b"head rule bytes"
+        sha = hashlib.sha256(data).hexdigest()
+        problems = []
+        for label, extra in (("a Transfer-Encoding header", [("Transfer-Encoding", "identity")]),
+                             ("a second X-Peer-File-Sha256", [("X-Peer-File-Sha256", sha)])):
+            mid, _meta = _receive_file(w, c, other, data, "h.txt")
+            w.hub.fault("get", "tamper", headers=extra)
+            is_error, text, d = c.call("fetch", {"msg_id": mid})
+            if is_error is not True or _err_code(d) != "hub_error":
+                problems.append("%s: %r %r" % (label, _err_code(d), text[-100:]))
+            if _listing(_box(w, mid)):
+                problems.append("%s: left %r" % (label, _listing(_box(w, mid))))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q13 a get answer with any Transfer-Encoding or two X-Peer-File-Sha256 values is refused, nothing left (F3)", get_head_rules)
+
+    def nul_cwd():
+        w = World(fx, "q14", files=True, cwd="/work/a\x00b")
+        c, other = _ready(w)
+        mid, _meta = _receive_file(w, c, other, b"x", "x.txt")
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error is not True or _err_code(d) != "cwd_unusable":
+            return ["a NUL in the cwd: %r %r" % (_err_code(d), text[-100:])], ()
+        return [], ()
+    _guard(suite, GRP_Q, "Q14 a session cwd holding a NUL starts, registers, and fetch is cwd_unusable (F4)", nul_cwd)
+
+    def open_claude_dir():
+        w = World(fx, "q15", files=True, real_cwd=True)
+        c, other = _ready(w)
+        mid, _meta = _receive_file(w, c, other, b"perm", "perm.txt")
+        claude = os.path.join(w.cwd, ".claude")
+        os.makedirs(claude, exist_ok=True)
+        problems = []
+        os.chmod(claude, 0o777)
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error is not True or _err_code(d) != "file_refused":
+            problems.append("an other-writable .claude: %r %r" % (_err_code(d), text[-100:]))
+        if w.hub.count("get") or os.path.lexists(_box(w)):
+            problems.append("an other-writable .claude was written through")
+        os.chmod(claude, 0o1777)
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error:
+            problems.append("control: a sticky other-writable .claude was refused: %r" % text[-100:])
+        os.chmod(claude, 0o755)
+        return problems, ()
+    _guard(suite, GRP_Q, "Q15 an other-writable .claude without the sticky bit is file_refused before any get; with it the fetch works (F6)", open_claude_dir)
+
+    def name_labelled():
+        w = World(fx, "q16", files=True, real_cwd=True)
+        c, other = _ready(w)
+        name = "read me" + chr(0xE9) + ".txt"
+        mid, _meta = _receive_file(w, c, other, b"label", name)
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        if is_error:
+            return ["fetch: %r" % text[-160:]], ()
+        problems = []
+        if d.get("path") != _box(w, mid, name):
+            problems.append("path %r" % (d.get("path"),))
+        if d.get("peerFileName") != json.dumps(name, ensure_ascii=True):
+            problems.append("peerFileName %r" % (d.get("peerFileName"),))
+        note = d.get("peerFileNameNote") or ""
+        if "DATA" not in note or "peer" not in note:
+            problems.append("no DATA label: %r" % (note,))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q16 the fetch answer labels the peer-chosen file name as peer DATA beside the path (F15)", name_labelled)
+
+    def unwritable_sink():
+        mod = _mod()
+        hub = SH.StubHub(new=True, files=True).start()
+        sink = None
+        try:
+            sender = Peer(hub, "a", "h", project="")
+            taker = Peer(hub, "b", "h", project="")
+            data = b"sink bytes"
+            mid, _meta, status = peer_send_file(sender, "b", "t", data, "s.txt")
+            if mid is None:
+                return ["the stub refused the send: %r" % (status,)], ()
+            taker.poll()
+            tok = _write(os.path.join(fx.base, "q17-token"), hub.token + "\n")
+            path = os.path.join(fx.base, "q17.sink")
+            sink = os.open(path, os.O_RDONLY | os.O_CREAT, 0o600)   # os.write fails EBADF
+            client = mod.HubClient(hub.url, tok)
+            try:
+                client.download("/peers/files/get", {"peerId": taker.peer_id, "msgId": mid,
+                                                     "instanceKey": taker.key}, len(data), sink, 30.0)
+                return ["a write to a read-only sink succeeded"], ()
+            except mod.LocalFileError as exc:
+                if exc.code != "file_refused" or path in exc.message:
+                    return ["code %r message %r" % (exc.code, exc.message)], ()
+            return [], ()
+        finally:
+            if sink is not None:
+                os.close(sink)
+            hub.stop()
+    _guard(suite, GRP_Q, "Q17 in-process: a local write error during download is LocalFileError file_refused, no path (G1)", unwritable_sink)
+
+    def linked_target():
+        w = World(fx, "q18", files=True, real_cwd=True)
+        c, other = _ready(w)
+        data = b"same bytes"
+        mid, _meta = _receive_file(w, c, other, data, "l.txt")
+        target = os.path.join(_mkbox(w, mid), "l.txt")
+        with open(target, "wb") as fh:
+            fh.write(data)
+        os.chmod(target, 0o600)
+        os.link(target, os.path.join(w.dir, "elsewhere-link"))
+        is_error, text, d = c.call("fetch", {"msg_id": mid})
+        problems = []
+        if is_error is not True or _err_code(d) != "file_exists":
+            problems.append("a hard-linked target of the same bytes: %r %r" % (_err_code(d), text[-100:]))
+        if _listing(_box(w, mid)) != ["l.txt"]:
+            problems.append("left %r" % (_listing(_box(w, mid)),))
+        return problems, ()
+    _guard(suite, GRP_Q, "Q18 a target with the same bytes but a second hard link is file_exists, never adopted (F8)", linked_target)
+
+
+# ---------------------------------------------------------------------------
 # S. the stub hub itself
 # ---------------------------------------------------------------------------
 
@@ -3523,6 +4795,136 @@ def _run_s(suite, fx):
         return problems, ()
     _guard(suite, GRP_S, "S10 the stub, new daemon: features, takeover, name-taken, superseded, strict list, name[:project][@host]", new_daemon)
 
+    def file_routes():
+        # R-0116 Step 2: a stub self-test (a control for the double), not red-first.
+        problems = []
+        plain = SH.StubHub(new=True).start()
+        try:
+            p = Peer(plain, "p", "h", project="")
+            if file_upload(plain, b"x", peer_id=p.peer_id, key=p.key)[0] != 404:
+                problems.append("a stub without files answered an upload")
+        finally:
+            plain.stop()
+        hub = SH.StubHub(new=True, files=True).start()
+        try:
+            a = Peer(hub, "a", "h1", project="")
+            b = Peer(hub, "b", "h2", project="")
+            again = api(hub, "register", {"instanceKey": a.key, "name": "a", "host": "h1", "project": ""})[1]
+            if again.get("features") != ["project", "superseded", "files"]:
+                problems.append("features %r" % (again.get("features"),))
+            up = lambda data=b"hello\n", **kw: file_upload(hub, data, **dict({"peer_id": a.peer_id, "key": a.key}, **kw))
+            for label, kw, want in (("no token", {"token": None}, 401),
+                                    ("no Content-Length", {"length": None, "data": b""}, 411),
+                                    ("a non-decimal Content-Length", {"length": "6x"}, 411),
+                                    ("no name", {"name": None}, 400),
+                                    ("a leading-dot name", {"name": ".x"}, 400),
+                                    ("a folded-marker name", {"name": chr(0xFF1C) + "system-reminder"}, 400),
+                                    ("an undecodable name", {"name": "%FF", "quote_name": False}, 400),
+                                    ("a name over 1536 chars", {"name": "%41" * 600, "quote_name": False}, 400),
+                                    ("a bad X-Peer-Id", {"peer_id": "pe_x"}, 400),
+                                    ("a bad key", {"key": "short"}, 400),
+                                    ("a wrong key", {"key": "z" * 22}, 409)):
+                status = up(**kw)[0]
+                if status != want:
+                    problems.append("%s: %d, want %d" % (label, status, want))
+            outsider = "aisc1_" + "o" * 30
+            hub.add_token(outsider)
+            if up(token=outsider)[0] != 404:
+                problems.append("a foreign token's upload was not 404")
+            hub.file_max = 16
+            status = up(data=b"x" * 17)[0]
+            if status != 413 or hub.uploads()[-1][1] != b"":
+                problems.append("over file_max: %d, %d bytes kept" % (status, len(hub.uploads()[-1][1])))
+            hub.file_max = SH.FILE_MAX
+            status, meta, _h = up()
+            want = {"name": "note.txt", "size": 6, "type": "text/plain",
+                    "sha256": hashlib.sha256(b"hello\n").hexdigest()}
+            if status != 200 or not SH.FILE_ID_RE.match((meta or {}).get("fileId", "")) or \
+                    {k: v for k, v in (meta or {}).items() if k != "fileId"} != want:
+                problems.append("upload answer %r %r" % (status, meta))
+                return problems, ()
+            png = up(data=b"\x89PNG\r\n\x1a\nrest", name="i.png")[1]
+            if (png or {}).get("type") != "image/png":
+                problems.append("PNG magic: %r" % (png,))
+            hub.file_quota = 30
+            if up(data=b"q" * 25)[0] != 413:
+                problems.append("over the quota was not 413")
+            hub.file_quota = None
+            send = {"peerId": a.peer_id, "instanceKey": a.key, "to": "b@h2", "text": "a file"}
+            if api(hub, "send", dict(send, fileId="pf_short"))[0] != 400:
+                problems.append("a bad fileId was not 400")
+            status, sent, _h = api(hub, "send", dict(send, fileId=meta["fileId"]))
+            if status != 200:
+                return problems + ["send with fileId: %d" % status], ()
+            if api(hub, "send", dict(send, fileId=meta["fileId"]))[0] != 400:
+                problems.append("a second bind of one upload was not 400")
+            got = [m for m in b.poll()["messages"] if m["msgId"] == sent["msgId"]]
+            if not got or got[0].get("file") != meta:
+                problems.append("poll did not carry the file: %r" % (got,))
+            status, headers, data = file_get(hub, {"peerId": b.peer_id, "msgId": sent["msgId"],
+                                                   "instanceKey": b.key})
+            if (status, data) != (200, b"hello\n") or headers.get("Content-Length") != "6" \
+                    or headers.get("X-Peer-File-Sha256") != want["sha256"] \
+                    or not headers.get("Content-Disposition", "").startswith("attachment"):
+                problems.append("get: %r %r %r" % (status, headers, data[:20]))
+            if file_get(hub, {"peerId": a.peer_id, "msgId": sent["msgId"], "instanceKey": a.key})[0] != 404:
+                problems.append("the sender could get a file not addressed to it")
+            if file_get(hub, {"peerId": b.peer_id, "msgId": MSG_A, "instanceKey": b.key})[0] != 404:
+                problems.append("an unknown message was not 404")
+            if file_get(hub, {"peerId": b.peer_id, "msgId": sent["msgId"], "x": 1})[0] != 400:
+                problems.append("an unknown key in the get body was not 400")
+            hub.fault("get", "tamper", sha="0" * 64)
+            if file_get(hub, {"peerId": b.peer_id, "msgId": sent["msgId"], "instanceKey": b.key})[1].get(
+                    "X-Peer-File-Sha256") != "0" * 64:
+                problems.append("the tamper fault did not override the sha")
+            hub.fault("get", "stall", after=2, seconds=0.3)
+            status, _h, data = file_get(hub, {"peerId": b.peer_id, "msgId": sent["msgId"], "instanceKey": b.key})
+            if status != 200 or data != b"he":
+                problems.append("the stall fault: %r %r" % (status, data))
+            hub_msg, hub_file = hub.send_as_hub(b.peer_id, "from the hub", b"hub data", "h.txt")
+            got = [m for m in b.poll()["messages"] if m["msgId"] == hub_msg]
+            if not got or got[0]["from"] != {"name": "hub", "project": "", "host": "ai-soul"} \
+                    or (got[0].get("file") or {}).get("fileId") != hub_file:
+                problems.append("send_as_hub: %r" % (got,))
+            hub.fault("upload", "early", status=413)
+            big = os.urandom(4 * 1024 * 1024)
+            status = up(data=big)[0]
+            if status != 413:
+                problems.append("the early fault's lingering close: status %r" % (status,))
+        finally:
+            hub.stop()
+        return problems, ()
+    _guard(suite, GRP_S, "S11 the stub, files: the upload head checks, the answer, fileId bound once, poll file, get, faults", file_routes)
+
+    def name_rule_parity():
+        # R-0116 Step 2: the stub's own port and the client's file_name_reason
+        # must agree; each was written from ai-soul's source independently.
+        mod = _mod()
+        names = [n for label, n, _b in NAME_REFUSALS if not label.startswith("order") and isinstance(n, str)]
+        names += ["report.txt", "a b.txt", "x.tar.gz", "\U0001f600" * 128]
+        problems = []
+        if len(names) != 20:
+            problems.append("the table holds %d names, not 20" % len(names))
+        for name in names:
+            ours, stubs = mod.file_name_reason(name), SH.hub_file_name_problem(name)
+            if ours != stubs:
+                problems.append("%r: client %r, stub %r" % (name[:20], ours, stubs))
+        return problems, ["%d names" % len(names)]
+    _guard(suite, GRP_S, "S12 the stub's name rule and the client's file_name_reason agree on 20 names", name_rule_parity)
+
+    def folded_text(hub):
+        problems = []
+        a, b = Peer(hub, "a"), Peer(hub, "b")
+        for text in ("a < system_reminder b", "x <<peer-message y", chr(0xFF1C) + "system-reminder",
+                     "<< end_peer message"):
+            status, body, _h = a.send("b", text)
+            if status != 400 or text in json.dumps(body):
+                problems.append("%r: %d" % (text, status))
+        if a.send("b", "system reminder (no bracket)")[0] != 200:
+            problems.append("the near miss was refused")
+        return problems, ()
+    _guard(suite, GRP_S, "S13 the stub refuses a folded-marker text at send (400), the near miss passes", with_hub(folded_text))
+
 
 # ---------------------------------------------------------------------------
 # driver
@@ -3534,7 +4936,7 @@ def run(opts=None):
     fx = Fixtures(keep=opts.keep)
     try:
         for step in (_run_a, _run_b, _run_c, _run_d, _run_e, _run_f, _run_g, _run_h, _run_i,
-                     _run_j, _run_k, _run_l, _run_n, _run_s):
+                     _run_j, _run_k, _run_l, _run_n, _run_o, _run_p, _run_q, _run_s):
             step(suite, fx)
     finally:
         fx.cleanup()

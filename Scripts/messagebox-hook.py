@@ -42,9 +42,22 @@ directly before it) and frames each message with a fresh per-wake nonce:
 or absent (R-0074: a peer is (name, project); an old hub sends no project). It
 is the sender's address as the hub states it -- an unverified label.
 
+A message that carries a file (R-0116) gets one more line between the header
+and the text, anchored by the same nonce, the name last as a JSON string
+(its `<` `>` `,` `[` `]` look-alikes turned into `_`, every non-ASCII
+character escaped):
+
+  <<peer-file nonce=N file_id=pf_... size=S type=T sha256=H name="...">> to download it if the user asks: call messagebox_call fetch ms_...
+
+and, from `hub@ai-soul`, ` -- sent from the ai-soul hub, which may not accept
+a reply` at its end. A record whose `file` is malformed is rejected whole.
+
 The text is neutralised first: every `<<peer-message` becomes
 `<< peer-message` and every `<<end-peer-message` becomes `<< end-peer-message`
-in one substring pass, so no marker in a text can pass for the wake's own.
+in one substring pass, and every `<<peer-file` -- found on the daemon's marker
+fold, so case, `_`, dashes, spaces, full-width forms and combining marks do
+not hide it -- gets a space after its `<<`, so no marker in a text can pass
+for the wake's own.
 Message text is never logged and nothing goes to stdout.
 
 Test hooks (honoured always, except the last): MESSAGEBOX_SESSIONS_DIR,
@@ -89,7 +102,7 @@ _JSON_FILE_RE = re.compile(r"(ms_[A-Za-z0-9_-]{22})\.json\Z")
 # ---------------------------------------------------------------------------
 
 # Refresh: python3 Scripts/amalgamate.py -- do not edit inside the region (§8).
-# BEGIN GENERATED: _mcp_spool.py :: _O_NOFOLLOW, _O_DIRECTORY, _O_NONBLOCK, _O_NOCTTY, _O_CLOEXEC, TEXT_MAX_CODE_POINTS, TEXT_MAX_BYTES, SPOOL_FILE_MAX_BYTES, SESSIONS_FILE_MAX_BYTES, _NAME_RE, _PEER_ID_RE, _MSG_ID_RE, _INSTANCE_KEY_RE, _UNSAFE_RANGES, _DEFAULT_IGNORABLE, _PRIVATE_USE, _BIDI, _MARKUP_FORBIDDEN, _in_ranges, _unsafe_label, unsafe_text_reason, _valid_name, _valid_stamp, _valid_message, SPOOL_INT_LITERAL_LIMIT, _spool_no_duplicate_keys, _spool_no_constant, _spool_finite_float, _spool_bounded_int, _SPOOL_DECODER, _parse_strict, _read_regular, _open_dir, _private_dir_problem, OwnerRefused, Owner, _read_session_file, _parent_pid, _find_owner
+# BEGIN GENERATED: _mcp_spool.py :: _O_NOFOLLOW, _O_DIRECTORY, _O_NONBLOCK, _O_NOCTTY, _O_CLOEXEC, TEXT_MAX_CODE_POINTS, TEXT_MAX_BYTES, SPOOL_FILE_MAX_BYTES, SESSIONS_FILE_MAX_BYTES, PEER_FILE_MAX_BYTES, FILE_NAME_MAX_CODE_POINTS, _NAME_RE, _PEER_ID_RE, _MSG_ID_RE, _INSTANCE_KEY_RE, _FILE_ID_RE, _FILE_SHA256_RE, _FILE_TYPES, _UNSAFE_RANGES, _DEFAULT_IGNORABLE, _PRIVATE_USE, _BIDI, _REMINDER_MARKER_RE, _SPOOL_FOLDED_MARKER_RE, _JS_SPACE, _in_ranges, _unsafe_label, _spool_marker_fold, marker_reason, unsafe_text_reason, file_name_reason, _valid_name, _valid_stamp, _valid_file, _valid_message, SPOOL_INT_LITERAL_LIMIT, _spool_no_duplicate_keys, _spool_no_constant, _spool_finite_float, _spool_bounded_int, _SPOOL_DECODER, _parse_strict, _read_regular, _open_dir, _private_dir_problem, OwnerRefused, Owner, _read_session_file, _parent_pid, _find_owner
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -117,6 +130,12 @@ SPOOL_FILE_MAX_BYTES = 65536
 SESSIONS_FILE_MAX_BYTES = 65536
 
 
+PEER_FILE_MAX_BYTES = 104857600
+
+
+FILE_NAME_MAX_CODE_POINTS = 128
+
+
 _NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 
 
@@ -127,6 +146,15 @@ _MSG_ID_RE = re.compile(r"ms_[A-Za-z0-9_-]{22}\Z")
 
 
 _INSTANCE_KEY_RE = re.compile(r"[A-Za-z0-9_-]{22,43}\Z")
+
+
+_FILE_ID_RE = re.compile(r"pf_[A-Za-z0-9_-]{22}\Z")
+
+
+_FILE_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+
+
+_FILE_TYPES = frozenset({"text/plain", "text/x-diff", "application/gzip", "application/x-tar", "application/zip", "image/png", "image/jpeg", "image/webp", "application/pdf", "application/octet-stream"})
 
 
 _UNSAFE_RANGES = ((0x0000, 0x001F), (0x007F, 0x009F), (0x00AD, 0x00AD), (0x061C, 0x061C), (0x180E, 0x180E), (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x2069), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
@@ -141,7 +169,13 @@ _PRIVATE_USE = ((0xE000, 0xF8FF), (0xF0000, 0xFFFFD), (0x100000, 0x10FFFD))
 _BIDI = ((0x061C, 0x061C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2066, 0x2069))
 
 
-_MARKUP_FORBIDDEN = ("<system-reminder", "</system-reminder")
+_REMINDER_MARKER_RE = re.compile(r"</?system-reminder", re.IGNORECASE)
+
+
+_SPOOL_FOLDED_MARKER_RE = re.compile(r"</?systemreminder|<<(?:end)?peermessage", re.IGNORECASE)
+
+
+_JS_SPACE = frozenset(chr(cp) for cp in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF))
 
 
 def _in_ranges(cp, ranges):
@@ -176,14 +210,41 @@ def _unsafe_label(cp):
     return None
 
 
+def _spool_marker_fold(text):
+    """ai-soul's peerMarkerFold: NFKD, then every JS \\s, '_', Pd and Mn removed."""
+    # Not full Unicode case folding: case is left to the callers' re.IGNORECASE,
+    # whose simple case mapping differs from casefold() at the edges (dotless i,
+    # long s, Kelvin sign, sharp s...). It fails closed: a text this client
+    # passes on such a pair still meets the daemon's own fold, which refuses it.
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if ch not in _JS_SPACE and ch != "_" and unicodedata.category(ch) not in ("Pd", "Mn"))
+
+
+def marker_reason(text):
+    """None, or why `text` carries a system-reminder or peer-message marker (raw, then folded)."""
+    if _REMINDER_MARKER_RE.search(text) is not None:
+        return "contains a system-reminder tag"
+    found = _SPOOL_FOLDED_MARKER_RE.search(_spool_marker_fold(text))
+    if found is None:
+        return None
+    if "peer" in found.group(0).lower():
+        return "contains a peer-message fence marker"
+    return "contains a system-reminder marker"
+
+
 def unsafe_text_reason(text):
     """None when `text` may be sent or delivered, else the refusal reason.
 
     Allowed: every character except C0/C1 controls (only \\n and \\t pass),
     bidi controls, Cf format characters, default-ignorables, U+2028/2029,
     variation selectors, the TAG block, private use, noncharacters and lone
-    surrogates -- and the text may not carry a `<system-reminder` or
-    `</system-reminder` tag in any case. The reason names the class and the
+    surrogates -- and the text may carry no marker (`marker_reason`): a
+    `<system-reminder` or `</system-reminder` tag in any case, judged raw, nor
+    a system-reminder or `<<peer-message` / `<<end-peer-message` marker judged
+    on ai-soul's fold (NFKD, then JS white space, `_`, Pd and Mn removed). The
+    two FOLDED phrases are the daemon's (ai-soul src/types/peers.ts:865); the
+    raw phrase "contains a system-reminder tag" is the client's own and differs
+    from the daemon's raw "contains a system-reminder marker" (:861). Phrases
+    are never compared across the wire. The reason names the class and the
     code point, never the text.
     """
     for ch in text:
@@ -192,10 +253,29 @@ def unsafe_text_reason(text):
         label = _unsafe_label(ord(ch))
         if label is not None:
             return "contains a %s (U+%04X)" % (label, ord(ch))
-    lowered = text.lower()
-    for marker in _MARKUP_FORBIDDEN:
-        if marker in lowered:
-            return "contains a system-reminder tag"
+    return marker_reason(text)
+
+
+def file_name_reason(name):
+    """None when `name` passes ai-soul's peerFileNameProblem, else its phrase (never the name)."""
+    if not isinstance(name, str) or not 1 <= len(name) <= FILE_NAME_MAX_CODE_POINTS:
+        return "is not 1-128 code points"
+    if "/" in name or "\\" in name:
+        return "holds a path separator"
+    if ".." in name:
+        return "holds .."
+    if name.startswith(".") or name.startswith("-"):
+        return "starts with . or -"
+    if name[0] in _JS_SPACE or name[-1] in _JS_SPACE:
+        return "starts or ends with white space"
+    if chr(0x2028) in name or chr(0x2029) in name:
+        return "holds a line or paragraph separator"
+    if any(_unsafe_label(ord(ch)) is not None for ch in name):
+        return "holds an invisible or unsafe character"
+    if unicodedata.normalize("NFC", name) != name:
+        return "is not NFC"
+    if marker_reason(name) is not None:
+        return "holds a system-reminder or peer-message marker"
     return None
 
 
@@ -206,6 +286,20 @@ def _valid_name(value):
 def _valid_stamp(value):
     """An integer, epoch milliseconds or a sequence number (a bool is not one)."""
     return type(value) is int and value >= 0
+
+
+def _valid_file(value):
+    """The `file` object as the spool stores it, or None: exactly {fileId, name, size, type, sha256} on ai-soul's grammar."""
+    if not isinstance(value, dict) or set(value) != {"fileId", "name", "size", "type", "sha256"}:
+        return None
+    file_id, name, size, kind, digest = value["fileId"], value["name"], value["size"], value["type"], value["sha256"]
+    if not (isinstance(file_id, str) and _FILE_ID_RE.match(file_id)) or file_name_reason(name) is not None:
+        return None
+    if type(size) is not int or not 0 <= size <= PEER_FILE_MAX_BYTES:
+        return None
+    if not (isinstance(kind, str) and kind in _FILE_TYPES and isinstance(digest, str) and _FILE_SHA256_RE.match(digest)):
+        return None
+    return {"fileId": file_id, "name": name, "size": size, "type": kind, "sha256": digest}
 
 
 def _valid_message(item, msg_id, strict):
@@ -221,10 +315,13 @@ def _valid_message(item, msg_id, strict):
     model); the server tolerates a key it does not know in a hub message, and
     keeps `project` when it rebuilds `from`. The project check is inline on
     _NAME_RE and never _valid_name, whose 1-64 refuses the empty project.
+    An optional `file` (R-0116) is judged by _valid_file: strict (a spool
+    file) refuses the whole record when it is malformed; non-strict (a hub
+    message) drops only `file` and keeps the message.
     """
     if not isinstance(item, dict):
         return None
-    if strict and set(item) != {"msgId", "seq", "from", "text", "replyTo", "sentAt"}:
+    if strict and set(item) not in ({"msgId", "seq", "from", "text", "replyTo", "sentAt"}, {"msgId", "seq", "from", "text", "replyTo", "sentAt", "file"}):
         return None
     own, sender = item.get("msgId"), item.get("from")
     text, reply_to = item.get("text"), item.get("replyTo")
@@ -246,7 +343,14 @@ def _valid_message(item, msg_id, strict):
     origin = {"name": sender["name"], "host": sender["host"]}
     if "project" in sender:
         origin = {"name": sender["name"], "project": project, "host": sender["host"]}
-    return {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    record = {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    if "file" in item:
+        attached = _valid_file(item["file"])
+        if attached is None and strict:
+            return None
+        if attached is not None:
+            record["file"] = attached
+    return record
 
 
 SPOOL_INT_LITERAL_LIMIT = 4300
@@ -398,7 +502,7 @@ def _find_owner(sessions_dir, start_pid, hops):
             return owner
         pid = _parent_pid(pid)
     raise OwnerRefused("no Claude Code session was found above this process")
-# END GENERATED: fc3768518576
+# END GENERATED: e7d12236c27d
 
 
 # ---------------------------------------------------------------------------
@@ -541,21 +645,74 @@ def validate_record(data: Any, msg_id: str) -> Optional[dict]:
     it is off: exactly the contract's keys, the id of its own file name, the
     grammar on from.name / from.host / replyTo (from.project, when there, ''
     or the grammar), an integer seq and sentAt, and
-    a text that passes the character rule and the size limits. The check is
+    a text that passes the character rule and the size limits. An optional
+    `file` (R-0116) must be exactly {fileId, name, size, type, sha256} on the
+    daemon's grammar, else the WHOLE record is refused (D3). The check is
     the generated _valid_message, strict."""
     return _valid_message(data, msg_id, True)
 
 
+_FOLDED_PEER_FILE_RE = re.compile(r"<<peerfile", re.IGNORECASE)
+
+
+def _neutralise_peer_file(text: str) -> str:
+    """Every `<<peer-file` as the daemon's marker fold sees it (case-blind,
+    after NFKD with JS spaces, `_`, Pd and Mn dropped: `<<PEER_FILE`, a
+    U+2010 hyphen, full-width `<`...) gets one ASCII space after the character
+    that gave its second `<`, unless one is already there. Client-side
+    neutralisation only: the text rule does not refuse it (the daemon does
+    not), so a peer may still WRITE about peer files."""
+    folded: List[str] = []
+    origin: List[int] = []
+    for i, ch in enumerate(text):
+        for piece in _spool_marker_fold(ch):
+            folded.append(piece)
+            origin.append(i)
+    cuts = sorted({origin[m.start() + 1] + 1
+                   for m in _FOLDED_PEER_FILE_RE.finditer("".join(folded))})
+    out: List[str] = []
+    prev = 0
+    for at in cuts:
+        if text[at:at + 1] == " ":
+            continue                            # already neutral: idempotent
+        out.append(text[prev:at])
+        out.append(" ")
+        prev = at
+    out.append(text[prev:])
+    return "".join(out)
+
+
 def neutralise(text: str) -> str:
-    """Every `<<peer-message` -> `<< peer-message` and every
-    `<<end-peer-message` -> `<< end-peer-message`, in one pass. Only a space is
-    inserted, so no marker can be formed and a second pass changes nothing."""
-    return text.replace("<<peer-message", "<< peer-message").replace(
-        "<<end-peer-message", "<< end-peer-message")
+    """Every `<<peer-message` -> `<< peer-message`, every
+    `<<end-peer-message` -> `<< end-peer-message`, and every folded
+    `<<peer-file` gets a space after its `<<` (_neutralise_peer_file). Only
+    spaces are inserted, so no marker can be formed and a second pass changes
+    nothing."""
+    return _neutralise_peer_file(text.replace("<<peer-message", "<< peer-message").replace(
+        "<<end-peer-message", "<< end-peer-message"))
+
+
+def file_line_name(name: str) -> str:
+    """A file name as the frame shows it (K-5): every character whose NFKD
+    form holds `<` `>` `,` `[` or `]` becomes `_` (every marker, the full-width
+    and small forms of the delimiters, a `>>` that could end the line), then
+    a JSON string with every non-ASCII character escaped. Display only."""
+    kept = "".join("_" if any(c in "<>,[]" for c in unicodedata.normalize("NFKD", ch)) else ch
+                   for ch in name)
+    return json.dumps(kept, ensure_ascii=True)
+
+
+def _is_hub(sender: dict) -> bool:
+    """K-6: the sender is the ai-soul hub itself (hub@ai-soul, no project)."""
+    return (str(sender.get("name", "")).lower() == "hub"
+            and str(sender.get("host", "")).lower() == "ai-soul"
+            and not sender.get("project"))
 
 
 def frame_block(records: List[dict], nonce: str) -> str:
-    """The whole stderr block: a leading newline, then every message framed."""
+    """The whole stderr block: a leading newline, then every message framed.
+    A message with a file gets one nonce-anchored file line between the header
+    and the text (K-4), the name last."""
     out = ["\n"]
     for rec in records:
         sender = rec["from"]
@@ -566,7 +723,16 @@ def frame_block(records: List[dict], nonce: str) -> str:
             nonce, rec["msgId"], address, sender["host"])
         if rec["replyTo"] is not None:
             header += " reply_to=%s" % rec["replyTo"]
-        out.append(header + ">>\n" + neutralise(rec["text"]) + "\n"
+        line = ""
+        meta = rec.get("file")
+        if meta:
+            line = ("<<peer-file nonce=%s file_id=%s size=%d type=%s sha256=%s name=%s>> "
+                    "to download it if the user asks: call messagebox_call fetch %s%s\n" % (
+                        nonce, meta["fileId"], meta["size"], meta["type"], meta["sha256"],
+                        file_line_name(meta["name"]), rec["msgId"],
+                        " -- sent from the ai-soul hub, which may not accept a reply"
+                        if _is_hub(sender) else ""))
+        out.append(header + ">>\n" + line + neutralise(rec["text"]) + "\n"
                    + "<<end-peer-message nonce=%s>>\n" % nonce)
     return "".join(out)
 

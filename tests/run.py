@@ -1206,12 +1206,18 @@ SUITES = [
     # TYPED: a fixed case table, written RED first (every row but group S failed
     # on the missing server). Group S tests the stub hub itself. N12
     # (owner.json written before info() can say registered) took it
-    # 193 -> 194, run RED first.
+    # 193 -> 194, run RED first. R-0116 (messagebox files): A +2, H +3, O 10,
+    # P 12, Q 11, S +3 (stub self-tests) = 235; B2 and the hook's E4
+    # re-pointed, A2 re-pointed to the 7-function enum (K-1), count-neutral;
+    # run RED first. The R-0116 code-mode security review's fix round: P13-P16
+    # and Q12-Q18 (F17, F9, G1, F18, F3, F4, F6, F15, F8), run RED first
+    # (235 -> 246).
     ("messagebox", run_messagebox,
      "mcp-messagebox, the peer-messaging client behind one messagebox_call "
      "tool, against an in-memory stub hub on loopback: the protocol envelope "
      "of a plain launch, the text rule (every refused class, the "
-     "system-reminder tag, CRLF, NFC, the length limits), the token file "
+     "system-reminder tag and ai-soul's folded markers, CRLF, NFC, the length "
+     "limits), the token file "
      "rules, owner detection (cli, sdk-cli, FORCE, DISABLE, no or ambiguous "
      "sessions file, the parent-chain walk), register / poll / spool / ack "
      "folding, duplicates and the 404 re-register, send / reply / ack / "
@@ -1221,11 +1227,16 @@ SUITES = [
      "SIGTERM, the start-up sweep, the handler crash layers, R-0074's "
      "(name, project) identity with the old-daemon probe, takeover, "
      "superseded and name-taken, owner.json written before the session "
-     "reports registered, and the stub hub's own state machine in "
-     "both daemon modes", 194),
+     "reports registered, R-0116's file transfer (the file name rule, the "
+     "streamed upload and its refusals, the feature gate, the transfer cap, "
+     "fetch under the session cwd and its refusals, the deadline), and the "
+     "stub hub's own state machine in both daemon modes and its file routes", 246),
     # TYPED: a fixed case table, written RED first (every row failed on the
     # missing hook). The hook is a stdlib script, not an MCP server, so no
-    # fleet roster sees it.
+    # fleet roster sees it. R-0116: group I, 7 rows, RED first (96 -> 103).
+    # The security review's fix round: I8 (F1, the folded <<peer-file), RED
+    # first (103 -> 104); the softened file line (F14) re-pointed I1-I4 and
+    # I7 through file_line_re and I2's end check, count-neutral.
     ("messagebox_hook", run_messagebox_hook,
      "messagebox-hook, the asyncRewake hand-off from a session's spool to the "
      "model: every quiet exit 0 (disabled, no spool, no or invalid sessions "
@@ -1234,8 +1245,10 @@ SUITES = [
      "stderr frame and the .delivered rename, seq order, the 10-message and "
      "16 KiB caps with the always-first rule, every failing file rejected and "
      "never injected, the idempotent fence transform, the claim race, no "
-     "network import, the from=NAME:PROJECT@HOST header, and end to end runs "
-     "against the real server and the stub hub (old and new daemon)", 96),
+     "network import, the from=NAME:PROJECT@HOST header, the folded-marker "
+     "rule, the nonce-anchored file line with its neutralised name and the "
+     "hub's no-reply hint, and end to end runs against the real server and "
+     "the stub hub (old and new daemon, and a file fetched)", 104),
     # TYPED: a fixed case table (A 55, B 39, C 16, D 17, E 15, F 31, G 24,
     # H 6 x 4 kinds + H7 + H8-H9 = 27, I 16, J 44, K 29, L 20, M 33, N 42,
     # O 18, P 5, Q 18, R 14, S 5, T 13, U 4, V 16 = 501; the lingering close

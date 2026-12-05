@@ -24,12 +24,20 @@ the owning Claude Code session the same way. This file holds that contract once:
   `ms_`/`pe_` + 22 base64url characters, an instance key of 22-43; a
   sender's project (R-0074) is `''` or the name grammar;
 * **the text rule** -- a hand copy of ai-soul's `isInvisibleUnsafe` with the
-  schedule predicate's `\\n`/`\\t` allow-list, plus a refusal of a
-  `<system-reminder` / `</system-reminder` tag, because the harness wraps a
-  rewake in one;
+  schedule predicate's `\\n`/`\\t` allow-list, plus the marker rule
+  (`marker_reason`, R-0116 D2): a `<system-reminder` / `</system-reminder` tag
+  judged raw, because the harness wraps a rewake in one, and a system-reminder
+  or `<<peer-message` / `<<end-peer-message` marker judged on ai-soul's
+  `peerMarkerFold` (NFKD, then the JavaScript `\\s` set, `_`, Pd and Mn
+  removed), so the client stops sending a text the hub refuses with 400;
+* **the file grammar** (R-0116) -- `file_name_reason`, a port of ai-soul's
+  `peerFileNameProblem` (branch order and phrases, the marker rule included,
+  D1), and `_valid_file`, the `{fileId, name, size, type, sha256}` object on
+  the daemon's grammar (size `0..104857600`);
 * **what a spool record is** -- `_valid_message`, one function for the server
-  (a hub message, extra keys tolerated) and the hook (a spool file, exactly the
-  contract's keys);
+  (a hub message, extra keys tolerated, a malformed `file` dropped alone) and
+  the hook (a spool file, exactly the contract's keys, a malformed `file`
+  refusing the record whole);
 * **strict JSON for those files** -- duplicate keys, NaN, infinities and integer
   literals over 4300 characters refused.
 
@@ -91,17 +99,26 @@ TEXT_MAX_CODE_POINTS = 8000
 TEXT_MAX_BYTES = 16384
 SPOOL_FILE_MAX_BYTES = 65536
 SESSIONS_FILE_MAX_BYTES = 65536
+PEER_FILE_MAX_BYTES = 104857600
+FILE_NAME_MAX_CODE_POINTS = 128
 
 _NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
 _PEER_ID_RE = re.compile(r"pe_[A-Za-z0-9_-]{22}\Z")
 _MSG_ID_RE = re.compile(r"ms_[A-Za-z0-9_-]{22}\Z")
 _INSTANCE_KEY_RE = re.compile(r"[A-Za-z0-9_-]{22,43}\Z")
+_FILE_ID_RE = re.compile(r"pf_[A-Za-z0-9_-]{22}\Z")
+_FILE_SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+_FILE_TYPES = frozenset({"text/plain", "text/x-diff", "application/gzip", "application/x-tar", "application/zip", "image/png", "image/jpeg", "image/webp", "application/pdf", "application/octet-stream"})
 
 _UNSAFE_RANGES = ((0x0000, 0x001F), (0x007F, 0x009F), (0x00AD, 0x00AD), (0x061C, 0x061C), (0x180E, 0x180E), (0x200B, 0x200F), (0x2028, 0x202E), (0x2060, 0x2069), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFF9, 0xFFFB), (0xE0000, 0xE007F), (0xE0100, 0xE01EF))
 _DEFAULT_IGNORABLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8), (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
 _PRIVATE_USE = ((0xE000, 0xF8FF), (0xF0000, 0xFFFFD), (0x100000, 0x10FFFD))
 _BIDI = ((0x061C, 0x061C), (0x200E, 0x200F), (0x202A, 0x202E), (0x2066, 0x2069))
-_MARKUP_FORBIDDEN = ("<system-reminder", "</system-reminder")
+_REMINDER_MARKER_RE = re.compile(r"</?system-reminder", re.IGNORECASE)
+_SPOOL_FOLDED_MARKER_RE = re.compile(r"</?systemreminder|<<(?:end)?peermessage", re.IGNORECASE)
+# ECMAScript \s with the u flag: TAB, LF, VT, FF, CR, U+FEFF, the Zs set (U+0020, U+00A0, U+1680,
+# U+2000-U+200A, U+202F, U+205F, U+3000) and U+2028 / U+2029 -- written as code points, never literals.
+_JS_SPACE = frozenset(chr(cp) for cp in (0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x20, 0xA0, 0x1680, 0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF))
 
 
 def _in_ranges(cp, ranges):
@@ -136,14 +153,41 @@ def _unsafe_label(cp):
     return None
 
 
+def _spool_marker_fold(text):
+    """ai-soul's peerMarkerFold: NFKD, then every JS \\s, '_', Pd and Mn removed."""
+    # Not full Unicode case folding: case is left to the callers' re.IGNORECASE,
+    # whose simple case mapping differs from casefold() at the edges (dotless i,
+    # long s, Kelvin sign, sharp s...). It fails closed: a text this client
+    # passes on such a pair still meets the daemon's own fold, which refuses it.
+    return "".join(ch for ch in unicodedata.normalize("NFKD", text) if ch not in _JS_SPACE and ch != "_" and unicodedata.category(ch) not in ("Pd", "Mn"))
+
+
+def marker_reason(text):
+    """None, or why `text` carries a system-reminder or peer-message marker (raw, then folded)."""
+    if _REMINDER_MARKER_RE.search(text) is not None:
+        return "contains a system-reminder tag"
+    found = _SPOOL_FOLDED_MARKER_RE.search(_spool_marker_fold(text))
+    if found is None:
+        return None
+    if "peer" in found.group(0).lower():
+        return "contains a peer-message fence marker"
+    return "contains a system-reminder marker"
+
+
 def unsafe_text_reason(text):
     """None when `text` may be sent or delivered, else the refusal reason.
 
     Allowed: every character except C0/C1 controls (only \\n and \\t pass),
     bidi controls, Cf format characters, default-ignorables, U+2028/2029,
     variation selectors, the TAG block, private use, noncharacters and lone
-    surrogates -- and the text may not carry a `<system-reminder` or
-    `</system-reminder` tag in any case. The reason names the class and the
+    surrogates -- and the text may carry no marker (`marker_reason`): a
+    `<system-reminder` or `</system-reminder` tag in any case, judged raw, nor
+    a system-reminder or `<<peer-message` / `<<end-peer-message` marker judged
+    on ai-soul's fold (NFKD, then JS white space, `_`, Pd and Mn removed). The
+    two FOLDED phrases are the daemon's (ai-soul src/types/peers.ts:865); the
+    raw phrase "contains a system-reminder tag" is the client's own and differs
+    from the daemon's raw "contains a system-reminder marker" (:861). Phrases
+    are never compared across the wire. The reason names the class and the
     code point, never the text.
     """
     for ch in text:
@@ -152,10 +196,29 @@ def unsafe_text_reason(text):
         label = _unsafe_label(ord(ch))
         if label is not None:
             return "contains a %s (U+%04X)" % (label, ord(ch))
-    lowered = text.lower()
-    for marker in _MARKUP_FORBIDDEN:
-        if marker in lowered:
-            return "contains a system-reminder tag"
+    return marker_reason(text)
+
+
+def file_name_reason(name):
+    """None when `name` passes ai-soul's peerFileNameProblem, else its phrase (never the name)."""
+    if not isinstance(name, str) or not 1 <= len(name) <= FILE_NAME_MAX_CODE_POINTS:
+        return "is not 1-128 code points"
+    if "/" in name or "\\" in name:
+        return "holds a path separator"
+    if ".." in name:
+        return "holds .."
+    if name.startswith(".") or name.startswith("-"):
+        return "starts with . or -"
+    if name[0] in _JS_SPACE or name[-1] in _JS_SPACE:
+        return "starts or ends with white space"
+    if chr(0x2028) in name or chr(0x2029) in name:
+        return "holds a line or paragraph separator"
+    if any(_unsafe_label(ord(ch)) is not None for ch in name):
+        return "holds an invisible or unsafe character"
+    if unicodedata.normalize("NFC", name) != name:
+        return "is not NFC"
+    if marker_reason(name) is not None:
+        return "holds a system-reminder or peer-message marker"
     return None
 
 
@@ -166,6 +229,20 @@ def _valid_name(value):
 def _valid_stamp(value):
     """An integer, epoch milliseconds or a sequence number (a bool is not one)."""
     return type(value) is int and value >= 0
+
+
+def _valid_file(value):
+    """The `file` object as the spool stores it, or None: exactly {fileId, name, size, type, sha256} on ai-soul's grammar."""
+    if not isinstance(value, dict) or set(value) != {"fileId", "name", "size", "type", "sha256"}:
+        return None
+    file_id, name, size, kind, digest = value["fileId"], value["name"], value["size"], value["type"], value["sha256"]
+    if not (isinstance(file_id, str) and _FILE_ID_RE.match(file_id)) or file_name_reason(name) is not None:
+        return None
+    if type(size) is not int or not 0 <= size <= PEER_FILE_MAX_BYTES:
+        return None
+    if not (isinstance(kind, str) and kind in _FILE_TYPES and isinstance(digest, str) and _FILE_SHA256_RE.match(digest)):
+        return None
+    return {"fileId": file_id, "name": name, "size": size, "type": kind, "sha256": digest}
 
 
 def _valid_message(item, msg_id, strict):
@@ -181,10 +258,13 @@ def _valid_message(item, msg_id, strict):
     model); the server tolerates a key it does not know in a hub message, and
     keeps `project` when it rebuilds `from`. The project check is inline on
     _NAME_RE and never _valid_name, whose 1-64 refuses the empty project.
+    An optional `file` (R-0116) is judged by _valid_file: strict (a spool
+    file) refuses the whole record when it is malformed; non-strict (a hub
+    message) drops only `file` and keeps the message.
     """
     if not isinstance(item, dict):
         return None
-    if strict and set(item) != {"msgId", "seq", "from", "text", "replyTo", "sentAt"}:
+    if strict and set(item) not in ({"msgId", "seq", "from", "text", "replyTo", "sentAt"}, {"msgId", "seq", "from", "text", "replyTo", "sentAt", "file"}):
         return None
     own, sender = item.get("msgId"), item.get("from")
     text, reply_to = item.get("text"), item.get("replyTo")
@@ -206,7 +286,14 @@ def _valid_message(item, msg_id, strict):
     origin = {"name": sender["name"], "host": sender["host"]}
     if "project" in sender:
         origin = {"name": sender["name"], "project": project, "host": sender["host"]}
-    return {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    record = {"msgId": own, "seq": item["seq"], "from": origin, "text": text, "replyTo": reply_to, "sentAt": item["sentAt"]}
+    if "file" in item:
+        attached = _valid_file(item["file"])
+        if attached is None and strict:
+            return None
+        if attached is not None:
+            record["file"] = attached
+    return record
 
 
 SPOOL_INT_LITERAL_LIMIT = 4300
