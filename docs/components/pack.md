@@ -11,8 +11,8 @@ sources:
   - tests/test_pack.py
   - tests/_stub_pack_hub.py
 verified:
-  commit: 5857bcf
-  date: 2026-12-04
+  commit: f1ede55
+  date: 2026-12-05
 links:
   - skills
   - security-review-20261204-073002
@@ -281,8 +281,9 @@ The text rule, the strict JSON parser and the file-read helpers are the
 messagebox's spool source `Scripts/_mcp_spool.py`, taken whole through one
 generated region. `pack.py` is a hand-declared non-server host
 `Scripts/amalgamate.py:DECLARED_HOSTS` ([[generated-regions]],
-[[0025-generate-do-not-import]]). The owner-walk blocks ride along inert; the
-script names none of them outside the region. Refresh with
+[[0025-generate-do-not-import]]). The owner-walk blocks, and since R-0116 the
+file-grammar blocks, ride along inert; the script names none of them outside the
+region. Refresh with
 `python3 Scripts/amalgamate.py`.
 
 ## Hooks

@@ -23,8 +23,8 @@ sources:
   - Scripts/_mcp_zstd.py
   - tests/test_generated_region.py
 verified:
-  commit: 0bbd343
-  date: 2026-12-04
+  commit: f1ede55
+  date: 2026-12-05
 links:
   - scripts
   - tests
@@ -157,10 +157,10 @@ scanner, which is the rule that lets a page document the marker it also carries
 <!-- BEGIN MEASURED: generated-region-census -->
 - MCP servers matching `Scripts/mcp-*.py`: 21, of which 21 carry at least one generated region
 - live generated regions in them: 202
-- block instances those regions emit: 995
-- distinct canonical blocks named on a marker: 403, out of the 407 defined by the 15 canonical sources
+- block instances those regions emit: 1006
+- distinct canonical blocks named on a marker: 414, out of the 418 defined by the 15 canonical sources
 
-Regions by how many blocks one marker names: 87 name 1 block; 47 name 2 blocks; 36 name 3 blocks; 1 name 6 blocks; 8 name 7 blocks; 12 name 8 blocks; 1 name 18 blocks; 1 name 19 blocks; 2 name 21 blocks; 2 name 25 blocks; 1 name 37 blocks; 1 name 39 blocks; 1 name 55 blocks; 2 name 144 blocks.
+Regions by how many blocks one marker names: 87 name 1 block; 47 name 2 blocks; 36 name 3 blocks; 1 name 6 blocks; 8 name 7 blocks; 12 name 8 blocks; 1 name 18 blocks; 1 name 19 blocks; 2 name 21 blocks; 2 name 25 blocks; 1 name 37 blocks; 1 name 50 blocks; 1 name 55 blocks; 2 name 144 blocks.
 
 The 115 region(s) that name more than one block, by the list written on the marker:
 
@@ -183,7 +183,7 @@ The 115 region(s) that name more than one block, by the list written on the mark
 | `OAUTH_TOKEN_LIMIT`, `OAUTH_BODY_LIMIT`, `OAUTH_JWT_LIMIT`, `OAUTH_INT_LITERAL_LIMIT`, `OAUTH_REFRESH_SKEW_S`, `OAUTH_MIN_REFRESH_INTERVAL_S`, `OAUTH_CALLBACK_HEAD_LIMIT`, `OAUTH_CALLBACK_BAD_LIMIT`, `OAUTH_CALLBACK_CONN_TIMEOUT_S`, `OAUTH_ERROR_KINDS`, `OAUTH_RELOGIN_CODES`, `OAUTH_ERROR_CODES`, `OAUTH_TRANSIENT_CODES`, `OAUTH_CODE_ALPHABET`, `OAUTH_B64URL_ALPHABET`, `OAUTH_ID_ALPHABET`, `OAuthError`, `_oauth_pairs_ok`, `OAuthProvider`, `_oauth_b64url`, `_oauth_b64url_decode`, `_oauth_pkce_pair`, `_oauth_new_state`, `_oauth_uuid4_urn`, `_oauth_token_ok`, `_oauth_state_matches`, `_oauth_authorize_url`, `_oauth_form_headers`, `_oauth_json_headers`, `_oauth_exchange_request`, `_oauth_refresh_request`, `_oauth_device_start_request`, `_oauth_device_poll_request`, `_oauth_error_code`, `_oauth_no_duplicate_keys`, `_oauth_no_constant`, `_oauth_bounded_int`, `_oauth_json_object`, `_oauth_status_refusal`, `_oauth_error_refusal`, `_oauth_parse_token_response`, `_oauth_device_interval`, `_oauth_parse_device_start`, `_oauth_parse_device_poll`, `_oauth_id_ok`, `_oauth_jwt_claims`, `_oauth_check_id_token`, `_oauth_scope_has`, `_oauth_account_claims`, `_oauth_token_due`, `_oauth_parse_callback`, `_oauth_callback_page`, `_oauth_callback_verdict`, `_oauth_listen`, `_oauth_sync_accept_callback` | 1 |
 | `WebSocketError`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_FRAME_BYTES`, `WS_MAX_MESSAGE_BYTES`, `_ws_parse_url`, `_ws_handshake_request`, `_ws_handshake_split`, `_ws_handshake_verify`, `_ws_mask`, `_ws_encode_frame`, `_ws_parse_frame`, `_ws_assemble`, `_ws_control_reply`, `_WsConnection`, `_ws_step`, `_ws_connect`, `_ws_recv`, `_ws_send` | 1 |
 | `_CODE_LINE_SEPARATORS`, `_code_clean`, `_code_line`, `_code_field`, `_ext_to_lang`, `EXT_TO_LANG`, `detect_language`, `_SnippetParser`, `extract_code_from_snippet`, `build_github_url`, `_grep_hits`, `_grep_str`, `parse_grep_results`, `warmup_code_session`, `_body_is_json`, `_grep_app_blocked`, `search_github`, `_code_fence`, `format_code_results` | 1 |
-| `_O_NOFOLLOW`, `_O_DIRECTORY`, `_O_NONBLOCK`, `_O_NOCTTY`, `_O_CLOEXEC`, `TEXT_MAX_CODE_POINTS`, `TEXT_MAX_BYTES`, `SPOOL_FILE_MAX_BYTES`, `SESSIONS_FILE_MAX_BYTES`, `_NAME_RE`, `_PEER_ID_RE`, `_MSG_ID_RE`, `_INSTANCE_KEY_RE`, `_UNSAFE_RANGES`, `_DEFAULT_IGNORABLE`, `_PRIVATE_USE`, `_BIDI`, `_MARKUP_FORBIDDEN`, `_in_ranges`, `_unsafe_label`, `unsafe_text_reason`, `_valid_name`, `_valid_stamp`, `_valid_message`, `SPOOL_INT_LITERAL_LIMIT`, `_spool_no_duplicate_keys`, `_spool_no_constant`, `_spool_finite_float`, `_spool_bounded_int`, `_SPOOL_DECODER`, `_parse_strict`, `_read_regular`, `_open_dir`, `_private_dir_problem`, `OwnerRefused`, `Owner`, `_read_session_file`, `_parent_pid`, `_find_owner` | 1 |
+| `_O_NOFOLLOW`, `_O_DIRECTORY`, `_O_NONBLOCK`, `_O_NOCTTY`, `_O_CLOEXEC`, `TEXT_MAX_CODE_POINTS`, `TEXT_MAX_BYTES`, `SPOOL_FILE_MAX_BYTES`, `SESSIONS_FILE_MAX_BYTES`, `PEER_FILE_MAX_BYTES`, `FILE_NAME_MAX_CODE_POINTS`, `_NAME_RE`, `_PEER_ID_RE`, `_MSG_ID_RE`, `_INSTANCE_KEY_RE`, `_FILE_ID_RE`, `_FILE_SHA256_RE`, `_FILE_TYPES`, `_UNSAFE_RANGES`, `_DEFAULT_IGNORABLE`, `_PRIVATE_USE`, `_BIDI`, `_REMINDER_MARKER_RE`, `_SPOOL_FOLDED_MARKER_RE`, `_JS_SPACE`, `_in_ranges`, `_unsafe_label`, `_spool_marker_fold`, `marker_reason`, `unsafe_text_reason`, `file_name_reason`, `_valid_name`, `_valid_stamp`, `_valid_file`, `_valid_message`, `SPOOL_INT_LITERAL_LIMIT`, `_spool_no_duplicate_keys`, `_spool_no_constant`, `_spool_finite_float`, `_spool_bounded_int`, `_SPOOL_DECODER`, `_parse_strict`, `_read_regular`, `_open_dir`, `_private_dir_problem`, `OwnerRefused`, `Owner`, `_read_session_file`, `_parent_pid`, `_find_owner` | 1 |
 | `_http_write_ready_file`, `_http_remove_ready_file` | 1 |
 | `_normalize`, `_WEB_LINE_SEPARATORS`, `_web_clean`, `_web_line`, `_WEB_URL_SAFE`, `_web_url`, `decode_duckduckgo_url`, `_raw_href`, `_has_class`, `_LiteParser`, `parse_lite_results`, `_decode_bing_url`, `_VOID_TAGS`, `_H`, `_LISTING`, `_FONTSTYLE`, `_start_close`, `_START_CLOSE`, `_end_priority`, `_END_PRIORITY`, `_END_PRIORITY_DEFAULT`, `_Node`, `_TREE_MAX_DEPTH`, `_TREE_SCAN_BUDGET`, `_TreeBuilder`, `_child_elements`, `_descendant_text`, `_iter_elements`, `parse_bing_results`, `warmup_session`, `_DDG_CHALLENGE_MARKERS`, `_ddg_blocked`, `search_ddg`, `_bing_blocked`, `search_bing`, `run_web`, `format_web_results` | 1 |
 | `parse_request`, `handle_expect_100`, `_single_header` | 1 |
@@ -192,7 +192,7 @@ The 115 region(s) that name more than one block, by the list written on the mark
 Generated into every one of the 21 servers: `JSON_INT_LITERAL_LIMIT`, `_LOG_KEYS_SHOWN`, `_LOG_VALUE_WIDTH`, `_configure_logging`, `_did_you_mean`, `_json_bounded_int`, `_json_finite_float`, `_json_no_constant`, `_log_value`, `_strict_dumps`, `_strict_loads`.
 Generated into every server but `Scripts/mcp-proxy.py`: `_json_error_window`, `_missing_function_refusal`.
 Generated into every server but `Scripts/mcp-webfetch.py`: `_error`, `_result`.
-<!-- END MEASURED: bd6353a93b97 -->
+<!-- END MEASURED: 44f17004bc91 -->
 
 A single region may name several blocks, and that is the whole of the gap between
 the region count and the block-instance count.
@@ -486,7 +486,12 @@ serves for both sides `Scripts/_mcp_spool.py:_valid_message`. Since R-0074
 grammar, checked inline on `_NAME_RE` rather than through `_valid_name`, whose
 1-64 length would refuse the empty project; the hook's strict mode accepts
 exactly `{name, host}` or `{name, project, host}`, and the server keeps `project`
-when it rebuilds `from`. A third host, the p:pack board client
+when it rebuilds `from`. Since R-0116 the source also holds the hub's file
+grammar, the port of its file-name rule `Scripts/_mcp_spool.py:file_name_reason`
+and the `file` object check `Scripts/_mcp_spool.py:_valid_file`, and the one
+raw-and-folded marker check both the name rule and the text rule use
+`Scripts/_mcp_spool.py:marker_reason`; `_MARKUP_FORBIDDEN` gave way to the two
+marker patterns ([[mcp-messagebox]]). A third host, the p:pack board client
 `ClaudeCode/skills/pack/scripts/pack.py` (`24bc918`), takes the source whole for
 its text rule only (below, "A host outside the glob"). The JSON source
 was the nearest home and the wrong question again: it owns how a JSON-RPC frame
@@ -528,13 +533,13 @@ answer, and the one thing this page must not let a generator answer for them.
 | `Scripts/_mcp_lsp.py` | 7 | `_abs_path`, `_abs_uri`, `_notify`, `_request`, `encode_lsp_message`, `path_to_uri`, `uri_to_path` |
 | `Scripts/_mcp_oauth.py` | 55 | `OAUTH_B64URL_ALPHABET`, `OAUTH_BODY_LIMIT`, `OAUTH_CALLBACK_BAD_LIMIT`, `OAUTH_CALLBACK_CONN_TIMEOUT_S`, `OAUTH_CALLBACK_HEAD_LIMIT`, `OAUTH_CODE_ALPHABET`, `OAUTH_ERROR_CODES`, `OAUTH_ERROR_KINDS`, `OAUTH_ID_ALPHABET`, `OAUTH_INT_LITERAL_LIMIT`, `OAUTH_JWT_LIMIT`, `OAUTH_MIN_REFRESH_INTERVAL_S`, `OAUTH_REFRESH_SKEW_S`, `OAUTH_RELOGIN_CODES`, `OAUTH_TOKEN_LIMIT`, `OAUTH_TRANSIENT_CODES`, `OAuthError`, `OAuthProvider`, `_oauth_account_claims`, `_oauth_authorize_url`, `_oauth_b64url`, `_oauth_b64url_decode`, `_oauth_bounded_int`, `_oauth_callback_page`, `_oauth_callback_verdict`, `_oauth_check_id_token`, `_oauth_device_interval`, `_oauth_device_poll_request`, `_oauth_device_start_request`, `_oauth_error_code`, `_oauth_error_refusal`, `_oauth_exchange_request`, `_oauth_form_headers`, `_oauth_id_ok`, `_oauth_json_headers`, `_oauth_json_object`, `_oauth_jwt_claims`, `_oauth_listen`, `_oauth_new_state`, `_oauth_no_constant`, `_oauth_no_duplicate_keys`, `_oauth_pairs_ok`, `_oauth_parse_callback`, `_oauth_parse_device_poll`, `_oauth_parse_device_start`, `_oauth_parse_token_response`, `_oauth_pkce_pair`, `_oauth_refresh_request`, `_oauth_scope_has`, `_oauth_state_matches`, `_oauth_status_refusal`, `_oauth_sync_accept_callback`, `_oauth_token_due`, `_oauth_token_ok`, `_oauth_uuid4_urn` |
 | `Scripts/_mcp_paging.py` | 7 | `DEFAULT_MAX_ANSWER_CHARS`, `DEFAULT_MAX_CHARS`, `PAGE_LINE_RESERVE`, `_FENCE_LINE_RE`, `_max_answer_chars`, `_offset`, `_rows_note` |
-| `Scripts/_mcp_spool.py` | 39 | `Owner`, `OwnerRefused`, `SESSIONS_FILE_MAX_BYTES`, `SPOOL_FILE_MAX_BYTES`, `SPOOL_INT_LITERAL_LIMIT`, `TEXT_MAX_BYTES`, `TEXT_MAX_CODE_POINTS`, `_BIDI`, `_DEFAULT_IGNORABLE`, `_INSTANCE_KEY_RE`, `_MARKUP_FORBIDDEN`, `_MSG_ID_RE`, `_NAME_RE`, `_O_CLOEXEC`, `_O_DIRECTORY`, `_O_NOCTTY`, `_O_NOFOLLOW`, `_O_NONBLOCK`, `_PEER_ID_RE`, `_PRIVATE_USE`, `_SPOOL_DECODER`, `_UNSAFE_RANGES`, `_find_owner`, `_in_ranges`, `_open_dir`, `_parent_pid`, `_parse_strict`, `_private_dir_problem`, `_read_regular`, `_read_session_file`, `_spool_bounded_int`, `_spool_finite_float`, `_spool_no_constant`, `_spool_no_duplicate_keys`, `_unsafe_label`, `_valid_message`, `_valid_name`, `_valid_stamp`, `unsafe_text_reason` |
+| `Scripts/_mcp_spool.py` | 50 | `FILE_NAME_MAX_CODE_POINTS`, `Owner`, `OwnerRefused`, `PEER_FILE_MAX_BYTES`, `SESSIONS_FILE_MAX_BYTES`, `SPOOL_FILE_MAX_BYTES`, `SPOOL_INT_LITERAL_LIMIT`, `TEXT_MAX_BYTES`, `TEXT_MAX_CODE_POINTS`, `_BIDI`, `_DEFAULT_IGNORABLE`, `_FILE_ID_RE`, `_FILE_SHA256_RE`, `_FILE_TYPES`, `_INSTANCE_KEY_RE`, `_JS_SPACE`, `_MSG_ID_RE`, `_NAME_RE`, `_O_CLOEXEC`, `_O_DIRECTORY`, `_O_NOCTTY`, `_O_NOFOLLOW`, `_O_NONBLOCK`, `_PEER_ID_RE`, `_PRIVATE_USE`, `_REMINDER_MARKER_RE`, `_SPOOL_DECODER`, `_SPOOL_FOLDED_MARKER_RE`, `_UNSAFE_RANGES`, `_find_owner`, `_in_ranges`, `_open_dir`, `_parent_pid`, `_parse_strict`, `_private_dir_problem`, `_read_regular`, `_read_session_file`, `_spool_bounded_int`, `_spool_finite_float`, `_spool_marker_fold`, `_spool_no_constant`, `_spool_no_duplicate_keys`, `_unsafe_label`, `_valid_file`, `_valid_message`, `_valid_name`, `_valid_stamp`, `file_name_reason`, `marker_reason`, `unsafe_text_reason` |
 | `Scripts/_mcp_websearch.py` | 37 | `_DDG_CHALLENGE_MARKERS`, `_END_PRIORITY`, `_END_PRIORITY_DEFAULT`, `_FONTSTYLE`, `_H`, `_LISTING`, `_LiteParser`, `_Node`, `_START_CLOSE`, `_TREE_MAX_DEPTH`, `_TREE_SCAN_BUDGET`, `_TreeBuilder`, `_VOID_TAGS`, `_WEB_LINE_SEPARATORS`, `_WEB_URL_SAFE`, `_bing_blocked`, `_child_elements`, `_ddg_blocked`, `_decode_bing_url`, `_descendant_text`, `_end_priority`, `_has_class`, `_iter_elements`, `_normalize`, `_raw_href`, `_start_close`, `_web_clean`, `_web_line`, `_web_url`, `decode_duckduckgo_url`, `format_web_results`, `parse_bing_results`, `parse_lite_results`, `run_web`, `search_bing`, `search_ddg`, `warmup_session` |
 | `Scripts/_mcp_websocket.py` | 22 | `WS_MAX_FRAME_BYTES`, `WS_MAX_HANDSHAKE_BYTES`, `WS_MAX_MESSAGE_BYTES`, `WebSocketError`, `_WsConnection`, `_ws_assemble`, `_ws_connect`, `_ws_control_reply`, `_ws_encode_frame`, `_ws_handshake_request`, `_ws_handshake_split`, `_ws_handshake_verify`, `_ws_mask`, `_ws_parse_frame`, `_ws_parse_url`, `_ws_recv`, `_ws_send`, `_ws_step`, `_ws_sync_close`, `_ws_sync_connect`, `_ws_sync_recv`, `_ws_sync_send` |
 | `Scripts/_mcp_zstd.py` | 25 | `ZSTD_DIRS_LINUX`, `ZSTD_DIRS_MACOS`, `ZSTD_FILES_LINUX`, `ZSTD_FILES_MACOS`, `ZSTD_MAX_CHUNK_BYTES`, `ZSTD_SONAMES_LINUX`, `ZSTD_SONAMES_MACOS`, `ZSTD_WINDOW_LOG_MAX`, `_ZSTD_D_WINDOW_LOG_MAX`, `_ZSTD_FRAME_MAGIC`, `_ZSTD_SKIPPABLE_TAIL`, `_ZSTD_STATE`, `_ZSTD_SYMBOLS`, `_ZstdInBuffer`, `_ZstdOutBuffer`, `_zstd_attempts`, `_zstd_cdll`, `_zstd_check_magic`, `_zstd_configure`, `_zstd_decompress`, `_zstd_error`, `_zstd_exists`, `_zstd_find_library`, `_zstd_load`, `_zstd_platform` |
 
-15 canonical sources define 407 blocks between them, and no name is defined by two of them.
-<!-- END MEASURED: 667d551b87a9 -->
+15 canonical sources define 418 blocks between them, and no name is defined by two of them.
+<!-- END MEASURED: a491a97b10a1 -->
 
 Its closing line is the disjointness the suite gates as a check rather than a
 count. The paging row read `5` until the edit that added the logging row: the
@@ -705,7 +710,7 @@ visible violation of the whole-or-nothing rule, not a presentation choice.
 | `_max_answer_chars` | `Scripts/_mcp_paging.py` | 7 | `Scripts/mcp-context7.py`, `Scripts/mcp-gd.py`, `Scripts/mcp-jenkins.py`, `Scripts/mcp-lldb.py`, `Scripts/mcp-postgres.py`, `Scripts/mcp-purity.py`, `Scripts/mcp-search.py` |
 | `_offset` | `Scripts/_mcp_paging.py` | 5 | `Scripts/mcp-context7.py`, `Scripts/mcp-lldb.py`, `Scripts/mcp-postgres.py`, `Scripts/mcp-purity.py`, `Scripts/mcp-tshark.py` |
 | `_rows_note` | `Scripts/_mcp_paging.py` | 5 | `Scripts/mcp-context7.py`, `Scripts/mcp-jenkins.py`, `Scripts/mcp-lldb.py`, `Scripts/mcp-postgres.py`, `Scripts/mcp-purity.py` |
-| `all 39 blocks (whole source)` | `Scripts/_mcp_spool.py` | 3 | `ClaudeCode/skills/pack/scripts/pack.py`, `Scripts/mcp-messagebox.py`, `Scripts/messagebox-hook.py` |
+| `all 50 blocks (whole source)` | `Scripts/_mcp_spool.py` | 3 | `ClaudeCode/skills/pack/scripts/pack.py`, `Scripts/mcp-messagebox.py`, `Scripts/messagebox-hook.py` |
 | `all 37 blocks (whole source)` | `Scripts/_mcp_websearch.py` | 2 | `Scripts/mcp-search.py`, `Scripts/search_duckduckgo.py` |
 | `WS_MAX_FRAME_BYTES` | `Scripts/_mcp_websocket.py` | 1 | `Scripts/mcp-gdc.py` |
 | `WS_MAX_HANDSHAKE_BYTES` | `Scripts/_mcp_websocket.py` | 1 | `Scripts/mcp-gdc.py` |
@@ -731,8 +736,8 @@ visible violation of the whole-or-nothing rule, not a presentation choice.
 | `_ws_sync_send` | `Scripts/_mcp_websocket.py` | 0 | no host |
 | `all 25 blocks (whole source)` | `Scripts/_mcp_zstd.py` | 5 | `Scripts/fetch.py`, `Scripts/mcp-search.py`, `Scripts/mcp-webfetch.py`, `Scripts/search_duckduckgo.py`, `Scripts/search_github.py` |
 
-28 hosts scanned; 407 canonical blocks, of which 403 are generated into at least one host; generated into no host: `_ws_sync_close`, `_ws_sync_connect`, `_ws_sync_recv`, `_ws_sync_send`.
-<!-- END MEASURED: c1e648c01933 -->
+28 hosts scanned; 418 canonical blocks, of which 414 are generated into at least one host; generated into no host: `_ws_sync_close`, `_ws_sync_connect`, `_ws_sync_recv`, `_ws_sync_send`.
+<!-- END MEASURED: a2f8612e373a -->
 
 `DEFAULT_MAX_CHARS` is worth naming here because of the state its first hosts
 were found in when `0f05101` lifted it. `mcp-git.py`, `mcp-inspect.py` and

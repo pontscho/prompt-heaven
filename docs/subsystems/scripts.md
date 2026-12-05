@@ -8,8 +8,8 @@ sources:
   - Scripts
   - Scripts/context-guard.sh
 verified:
-  commit: 0bbd343
-  date: 2026-12-04
+  commit: f1ede55
+  date: 2026-12-05
 links:
   - overview
   - mcp-proxy
@@ -376,7 +376,7 @@ registered yet: the smoke check runs each as unregistered
   reference is `ClaudeCode/skills/mcp-gd/SKILL.md`. Registration on the Mac and
   the mcp-proxy child on the Linux host are owner steps.
 - `Scripts/mcp-messagebox.py` (`messagebox_call`: `info`, `list`, `send`,
-  `reply`, `ack`, `status` `Scripts/mcp-messagebox.py:FUNCTIONS`) carries
+  `reply`, `ack`, `status`, `fetch` `Scripts/mcp-messagebox.py:FUNCTIONS`) carries
   messages between one user's Claude Code sessions through the ai-soul hub's
   `/peers/*` routes, writing each inbound message into a private per-session
   spool. It is configured only by its `MESSAGEBOX_*` environment, always starts,
@@ -385,7 +385,9 @@ registered yet: the smoke check runs each as unregistered
   `(name, project)`: `MESSAGEBOX_NAME` and `MESSAGEBOX_PROJECT`, the project
   otherwise derived from the git toplevel, and the hook frames a sender as
   `NAME:PROJECT@HOST`. A tool result's text is rendered as Markdown fields while
-  its `structuredContent` stays JSON (`5772c10`). The smoke row sets
+  its `structuredContent` stays JSON (`5772c10`). Since R-0116 `send` and
+  `reply` may attach one local file and `fetch` downloads a received one into
+  the session's `.claude/messagebox/<msgId>/`, when the hub lists `files`. The smoke row sets
   `MESSAGEBOX_DISABLE=1` so a test run never registers a real session
   `Scripts/_mcp_smoke_test.py:SERVERS`. Its other half,
   `Scripts/messagebox-hook.py`, reads only that spool and hands the messages to

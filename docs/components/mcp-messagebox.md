@@ -3,7 +3,7 @@ name: mcp-messagebox
 type: component
 status: active
 title: mcp-messagebox — peer messages between one user's Claude Code sessions
-description: The stdio MCP server behind one messagebox_call tool (info, list, send, reply, ack, status) that registers its Claude Code session at the ai-soul hub, polls it and writes inbound messages to a private per-session spool, and its other half, the messagebox-hook asyncRewake script that reads only that spool and hands the messages to the model in a nonce-framed block with no network; the MESSAGEBOX_* environment and the fail-closed activation, the R-0074 (name, project) peer identity with its keyed protocol, legacy latch and two terminal states, the hub client's token, redirect and size rules, the ack state machine, the _mcp_spool canonical source both carry whole, the text rule that refuses rather than sanitizes, cancel, how it is tested against the stub hub, and what it declares rather than gates.
+description: The stdio MCP server behind one messagebox_call tool (info, list, send, reply, ack, status, fetch) that registers its Claude Code session at the ai-soul hub, polls it and writes inbound messages to a private per-session spool, and its other half, the messagebox-hook asyncRewake script that reads only that spool and hands the messages to the model in a nonce-framed block with no network; the MESSAGEBOX_* environment and the fail-closed activation, the R-0074 (name, project) peer identity with its keyed protocol, legacy latch and two terminal states, R-0116 peer files (a file param on send and reply uploaded before the send, fetch into the session cwd under fd-relative private directories with the size and sha256 checked against the frame, the features gate, the two-transfer cap, the 900 s deadline with its watchdog, the daemon's file-name rule, one raw and folded marker check, strict hook and non-strict server, the nonce-anchored file line), the hub client's token, redirect and size rules, the ack state machine, the _mcp_spool canonical source both carry whole, the text rule that refuses rather than sanitizes, cancel, how it is tested against the stub hub, and what it declares rather than gates.
 sources:
   - Scripts/mcp-messagebox.py
   - Scripts/messagebox-hook.py
@@ -12,13 +12,15 @@ sources:
   - tests/test_messagebox.py
   - tests/test_messagebox_hook.py
 verified:
-  commit: 5857bcf
-  date: 2026-12-04
+  commit: f1ede55
+  date: 2026-12-05
 links:
   - scripts
   - tests
   - pack
   - security-review-20261204-073002
+  - security-review-20261205-144033
+  - security-review-20261205-160000
   - generated-regions
   - hooks
   - 0014-a-canonical-source-is-a-domain
@@ -56,8 +58,11 @@ both suites landed in `2191df6`. The hook's bounded startup wait came in
 refusal in `95ea101`. R-0074, the (name, project) peer identity with the keyed
 protocol and the two terminal states, came in `5857bcf`, with a code-mode
 security review (APPROVE, three LOW verified, F9-F14 left unverified over the
-verify budget) [[security-review-20261204-073002]]. This page is verified
-against `5857bcf`. The hub belongs to
+verify budget) [[security-review-20261204-073002]]. R-0116, peer files (the
+client side of ai-soul R-0072), came after `96c4f67`, with a plan-mode review
+[[security-review-20261205-144033]] and a code-mode review whose six LOW
+findings were fixed red first [[security-review-20261205-160000]] (see
+[Files](#files-r-0116)). The hub belongs to
 ai-soul, not to this repo: this page describes the client and the
 [stub](#how-it-is-tested) that models the hub, and it makes no claim about the
 real hub's code. No ADR covers this design yet. No skill doc exists for it either:
@@ -96,8 +101,9 @@ raises `Scripts/mcp-messagebox.py:config_from_env`:
   not `cli`.
 - Test hooks, honoured always and named in the module docstring so they surprise
   no one: `MESSAGEBOX_SESSIONS_DIR`, `MESSAGEBOX_ROOT` and `MESSAGEBOX_WALK_PID`.
-  `MESSAGEBOX_POLL_MS_FOR_TEST` is honoured only when `MESSAGEBOX_SESSIONS_DIR` is
-  also set `Scripts/mcp-messagebox.py`.
+  `MESSAGEBOX_POLL_MS_FOR_TEST` and `MESSAGEBOX_FILE_DEADLINE_MS_FOR_TEST` are
+  honoured only when `MESSAGEBOX_SESSIONS_DIR` is also set
+  `Scripts/mcp-messagebox.py:config_from_env`.
 - `MESSAGEBOX_NAME` — the session's name at the hub, `[A-Za-z0-9._-]{1,64}`
   with at least one ASCII letter or digit (pack.py's member rule). Empty counts
   as unset.
@@ -187,10 +193,11 @@ one hand table `Scripts/mcp-messagebox.py:ACCEPTED`:
 |---|---|---|
 | `info` | none | this session's name, project and host, hub state (`registered`, `reachable`, `tokenDead`, `legacy`, `stopped`, `lastError`), the age of the last poll and the local unread count. After the legacy latch `project` reads `''`, since the hub holds none for this session `Scripts/mcp-messagebox.py:info` |
 | `list` | none | live sessions by address (`name`, or `name:project`), host, last-seen stamp and `self`, every row validated, a row's `project` `''` or the name grammar `Scripts/mcp-messagebox.py:fn_list` |
-| `send` | `to`, `text` | message one session by its address from `list`, `name[:project]`, with `@host` only to pin a host `Scripts/mcp-messagebox.py:fn_send` |
-| `reply` | `msg_id`, `text` | answer a message this session holds. The hub routes the reply by the replied message's sender, never by a name. Then mark it read `Scripts/mcp-messagebox.py:fn_reply` |
+| `send` | `to`, `text`, optional `file` | message one session by its address from `list`, `name[:project]`, with `@host` only to pin a host; a `file` (an absolute path) is uploaded first, see [Files](#files-r-0116) `Scripts/mcp-messagebox.py:fn_send` |
+| `reply` | `msg_id`, `text`, optional `file` | answer a message this session holds. The hub routes the reply by the replied message's sender, never by a name. Then mark it read `Scripts/mcp-messagebox.py:fn_reply` |
 | `ack` | `msg_id` | mark a held message read `Scripts/mcp-messagebox.py:fn_ack` |
 | `status` | `msg_ids` | the delivery state of messages this session sent, bounded by `Scripts/mcp-messagebox.py:STATUS_MAX_IDS` `Scripts/mcp-messagebox.py:fn_status` |
+| `fetch` | `msg_id` | download the file of a received message into `<session cwd>/.claude/messagebox/<msgId>/`; answers the path, never the content `Scripts/mcp-messagebox.py:fn_fetch` |
 
 A call with no `function` and nothing else gets an unflagged status text. That
 text never contains a path, a token, a peer id or message text
@@ -222,8 +229,13 @@ C0/C1 controls (only `\n` and `\t` pass), bidi controls, Cf format characters,
 default-ignorables, the line and paragraph separators, variation selectors, the
 TAG block, private use, noncharacters and lone surrogates. A `<system-reminder` or
 `</system-reminder` tag is refused in any letter case, because the harness wraps
-a rewake in one `Scripts/_mcp_spool.py:unsafe_text_reason`. The refusal names the
-character class and the code point, never the text. The limits are
+a rewake in one `Scripts/_mcp_spool.py:unsafe_text_reason`. Since R-0116 the
+same marker check also judges the text on ai-soul's marker fold, so a
+system-reminder or `<<peer-message` / `<<end-peer-message` marker hidden by
+case, `_`, dashes, white space, full-width forms or combining marks is refused
+too, as the hub refuses it `Scripts/_mcp_spool.py:marker_reason`. The refusal
+names the character class and the code point, or the marker class, never the
+text. The limits are
 `Scripts/_mcp_spool.py:TEXT_MAX_CODE_POINTS` and
 `Scripts/_mcp_spool.py:TEXT_MAX_BYTES`. The same rule judges inbound messages, so
 a peer cannot deliver what this session could not send.
@@ -254,6 +266,104 @@ a column. A refusal reads `error (<code>): <message>` on its first line, the
 message sentence verbatim, and `structuredContent` keeps the `error` object. The
 status banner of a function-less call stays plain text. The renderer returns only
 what the handlers already returned: no peer id, no token and no message body.
+
+### Files (R-0116)
+
+The ai-soul R-0072 hub carries at most one file per message, and this server is
+its client side. The design follows the R-0116 plan's owner decisions D1-D4;
+its reviews are [[security-review-20261205-144033]] (plan) and
+[[security-review-20261205-160000]] (code, with the fix round).
+
+- **Sending.** `send` and `reply` take an optional `file`, an absolute path. The
+  file is uploaded first, in one streamed `POST /peers/files/upload`, and only
+  then is the message sent with the returned `fileId`
+  `Scripts/mcp-messagebox.py:fn_send` `Scripts/mcp-messagebox.py:fn_reply`. The
+  local address check runs before the upload, so a send refused locally leaves no
+  orphan upload `Scripts/mcp-messagebox.py:check_address`. The path is opened
+  `O_NOFOLLOW | O_NONBLOCK` and judged on the descriptor before any byte is
+  read: a regular file of at most `Scripts/_mcp_spool.py:PEER_FILE_MAX_BYTES`,
+  named by the NFC form of its basename `Scripts/mcp-messagebox.py:open_upload`.
+  The client hashes exactly the bytes it streams; a file that shrinks meanwhile is
+  `file_changed`, and the upload answer must echo the id grammar, the name, the
+  size, a known type and the local sha256, else `hub_error` and no send
+  `Scripts/mcp-messagebox.py:upload`. An empty `file` is refused rather than
+  dropped as an empty schema value
+  `Scripts/mcp-messagebox.py:handle_messagebox_call`. The send answer adds
+  `file` (`fileId`, `name`, `size`, `type`).
+- **The name rule (D1)** is a port of ai-soul's `peerFileNameProblem`, branch
+  order and phrases included: at most
+  `Scripts/_mcp_spool.py:FILE_NAME_MAX_CODE_POINTS` code points, no path
+  separator or `..`, no leading `.` or `-`, no leading or trailing JavaScript
+  white space, no line or paragraph separator, no invisible or unsafe character,
+  NFC, and no marker `Scripts/_mcp_spool.py:file_name_reason`. A name is refused,
+  never rewritten, and the refusal never repeats it.
+- **One marker check (D2)** serves the name rule and the text rule alike: the raw
+  `<system-reminder` tag, then the system-reminder and peer-message markers on
+  ai-soul's fold (NFKD, then JavaScript white space, `_`, Pd and Mn dropped)
+  `Scripts/_mcp_spool.py:marker_reason` `Scripts/_mcp_spool.py:_spool_marker_fold`.
+- **Receiving (D3).** A polled message may carry `file`, exactly `{fileId, name,
+  size, type, sha256}` on the daemon's grammar `Scripts/_mcp_spool.py:_valid_file`.
+  The server judges it non-strict: a malformed `file` drops only the `file`, the
+  message is kept, and "an inbound file was dropped" is logged once per id
+  `Scripts/mcp-messagebox.py:_poll`. The hook judges it strict: a spool record
+  with a malformed `file` is rejected whole (see [The hook](#the-hook)).
+- **`fetch(msg_id)`** downloads the file of a received message into
+  `<session cwd>/.claude/messagebox/<msgId>/<name>` `Scripts/mcp-messagebox.py:fetch`.
+  The frame is read back from the spool and re-validated strict; a message
+  without one is `no_file`. Below the cwd every step is fd-relative: `.claude` is
+  created `0700` when absent and must be a directory of the user that is not
+  other-writable without the sticky bit; `messagebox` and `<msgId>` are created
+  `0700` and must be private `Scripts/mcp-messagebox.py:_private_subdir`. The
+  bytes go to `<name>.part`, created `O_EXCL | O_NOFOLLOW` and `0600`. Before the
+  first byte is written, `Content-Length` must equal the frame's size, no
+  `Transfer-Encoding` may appear and exactly one `X-Peer-File-Sha256` must be a
+  sha256 `Scripts/mcp-messagebox.py:download`; afterwards the header digest, the
+  local digest and the frame's must agree, else `download_refused`. The file is
+  put in place by `link`, then the `.part` is unlinked; nothing is ever renamed
+  over anything. An existing target is adopted (`existing: true`) only when it is
+  a single-link regular file of the user with the frame's size and sha256, else
+  `file_exists` `Scripts/mcp-messagebox.py:_same_file`. Every failure removes the
+  `.part`; a `.part` left by an earlier run is refused, never reused. `fetch`
+  sends no ack and does not mark the message read.
+- **The fetch answer** is `msgId`, `path`, `size`, `type` and `existing`, plus
+  `peerFileName` (the name as an ASCII-escaped JSON string) and
+  `peerFileNameNote`, which says the path ends in a name the sending peer chose,
+  data and never instructions (review F15). Never the content.
+- **The features gate.** Before the first register a file call is
+  `not_registered`; after it, unless the register answer listed `files`, `send`
+  and `reply` with `file` and `fetch` are `files_unsupported` and nothing is sent
+  `Scripts/mcp-messagebox.py:_file_gate`. `fetch` stays in the function enum
+  either way (plan K-1).
+- **The transfer cap.** At most `Scripts/mcp-messagebox.py:FILE_MAX_TRANSFERS`
+  transfers, uploads and fetches together, run per process; one more is
+  `transfer_busy` before anything is opened, created or sent
+  `Scripts/mcp-messagebox.py:_take_slot`.
+- **The deadline.** A transfer has a total deadline of
+  `Scripts/mcp-messagebox.py:FILE_DEADLINE_S`, the daemon's own write deadline.
+  Before every socket operation the timeout is set to the smaller of
+  `Scripts/mcp-messagebox.py:FILE_IO_TIMEOUT_S` and what is left of the total
+  `Scripts/mcp-messagebox.py:_arm`, and a watchdog timer shuts the socket down
+  when the total runs out, because a per-operation timeout alone restarts with
+  every byte a dripping hub sends `Scripts/mcp-messagebox.py:_TransferWatchdog`.
+  Either way the answer is `deadline`.
+- **The transport.** File transfers use `http.client` directly, not the `urllib`
+  opener, so the client can stream from the checked descriptor and still read the
+  status after the hub refuses mid-body `Scripts/mcp-messagebox.py:_connection`.
+  By construction it follows no redirect and consults no proxy; `https` gets
+  `ssl.create_default_context()`; the token is re-read per transfer. An early
+  refusal followed by a lingering close is read as its status; a 200 to a body
+  cut short is `bad_response` `Scripts/mcp-messagebox.py:HubClient.upload`. Both
+  file routes are keyed `Scripts/mcp-messagebox.py:_KEYED_ROUTES`, so a 409
+  `superseded` there is terminal as on `send`.
+- **Refusal codes** of the file paths: `invalid_params`; `file_refused` (the
+  local name or file rule, an upload 400 or 411, a download directory that fails
+  its check, a name too long for the file system, a leftover `.part`, a local
+  I/O error); `file_too_large` (local size or an upload 413); `file_changed`;
+  `files_unsupported`; `transfer_busy`; `deadline`; `not_found` (an upload 404);
+  `file_unavailable` (a get 404, one answer for unknown, expired and foreign);
+  `no_file`; `cwd_unusable`; `download_refused`; `file_exists`; `spool_error`;
+  and the hub codes of `_tool_error` `Scripts/mcp-messagebox.py:_file_tool_error`.
+  No file-route 404 forces a re-register.
 
 ## The hub client
 
@@ -287,6 +397,9 @@ Every hub call is one JSON `POST` built by one method
 - **TLS** is whatever `urllib` does for an `https` URL, which is the stdlib's
   default certificate verification. The client adds no TLS policy of its own.
   Plain `http` is accepted for any host (see [Declared, not gated](#declared-not-gated)).
+- **File transfers are the exception** to the one method: they stream through
+  `http.client` under the same no-proxy, no-redirect and token rules, see
+  [Files](#files-r-0116).
 
 ## The poller and the ack state machine
 
@@ -411,14 +524,19 @@ canonical source holds that contract once `Scripts/_mcp_spool.py`:
   other bit `Scripts/_mcp_spool.py:_private_dir_problem`;
 - the grammar of a name or host, a sender's project (`''` or the name grammar),
   a message id, a peer id and an instance key;
-- the text rule;
+- the text rule, with its raw and folded marker check;
+- the file grammar since R-0116: the daemon's file-name rule, the file id, size,
+  type and sha256 grammar, and the `file` object check
+  `Scripts/_mcp_spool.py:_valid_file`;
 - the record check, `Scripts/_mcp_spool.py:_valid_message`. The server uses it
   non-strict (a hub message may carry keys it does not know). The hook uses it
   strict: exactly the contract's keys, in the record and in `from`, where `from`
   is `{name, host}` or, since R-0074, `{name, project, host}` with a project of
   `''` or the name grammar (checked inline on `_NAME_RE`, since `_valid_name`'s
   1-64 would refuse the empty project). Both keep `project` when they rebuild
-  `from`;
+  `from`. An optional `file` is the one extra key the strict mode allows: a
+  malformed one rejects the record whole in strict mode and is dropped alone in
+  non-strict mode (D3);
 - a strict JSON parser for those files: no duplicate key, no NaN or infinity, no
   over-long integer literal, no trailing data `Scripts/_mcp_spool.py:_parse_strict`.
 
@@ -516,9 +634,29 @@ unverified label (review F8). `NAME`, `PROJECT` and `HOST` have
 already passed the name grammar, so they cannot carry a space or `>>`, and the
 `:` is the hook's own. The text
 is neutralised in one pass: every `<<peer-message` and `<<end-peer-message`
-gains a space after `<<`. Only spaces are inserted, so no marker the wake did not
-write can survive, and a second pass changes nothing
-`Scripts/messagebox-hook.py:neutralise`.
+gains a space after `<<`, and so does every `<<peer-file` as ai-soul's marker
+fold sees it, so case, `_`, dashes, spaces, full-width forms and combining marks
+do not hide one (review F1) `Scripts/messagebox-hook.py:_neutralise_peer_file`.
+Only spaces are inserted, so no marker the wake did not write can survive, and a
+second pass changes nothing `Scripts/messagebox-hook.py:neutralise`. The text
+rule does not refuse `<<peer-file`, because the daemon does not: a peer may
+still write about peer files.
+
+**The file line (D4).** A message that carries a file gets one more line between
+the header and the text, anchored by the same nonce, so no stored text can forge
+it:
+
+```
+<<peer-file nonce=N file_id=pf_... size=S type=T sha256=H name="...">> to download it if the user asks: call messagebox_call fetch ms_...
+```
+
+The name comes last, as a JSON string with every non-ASCII character escaped,
+after every character whose NFKD form holds `<`, `>`, `,`, `[` or `]` has become
+`_` `Scripts/messagebox-hook.py:file_line_name`; it is display only, and `fetch`
+uses the stored name. The hint is conditional on the user's wish rather than an
+imperative (review F14). A message from `hub@ai-soul` with no project gets
+` -- sent from the ai-soul hub, which may not accept a reply` at the end of the
+line `Scripts/messagebox-hook.py:_is_hub` `Scripts/messagebox-hook.py:frame_block`.
 
 **No network.** The hook imports no `socket`, `urllib`, `http` or `ssl`, and
 neither does any block of the spool source. A suite row parses the hook's AST to
@@ -539,7 +677,9 @@ daemon thread started outside the read loop, and it never writes to stdout.
 Cancel is **reply-only**. `notifications/cancelled` cancels the request's task,
 so the reply is suppressed, but the worker thread runs on to the hub call's own
 timeout. **A cancelled `send` therefore still reaches the hub**
-`Scripts/mcp-messagebox.py:_cancel_request` `tests/test_cancel.py:FLEET`.
+`Scripts/mcp-messagebox.py:_cancel_request` `tests/test_cancel.py:FLEET`, and a
+cancelled file transfer runs on to its end or its deadline, holding a worker and
+one of the transfer slots meanwhile.
 Timeouts are `Scripts/mcp-messagebox.py:HUB_TOOL_TIMEOUT_S` for tool calls,
 `Scripts/mcp-messagebox.py:HUB_POLL_TIMEOUT_S` for the poller and
 `Scripts/mcp-messagebox.py:HUB_BYE_TIMEOUT_S` for `bye`. The wire debug log is
@@ -575,6 +715,19 @@ Two suites, both written red first. Their case counts are written once, in
     takeover, `superseded` and `name-taken`, and N12, `owner.json` written
     before `info` can say registered, with a failed write still registering
     `tests/test_messagebox.py:_run_n`;
+  - R-0116: group O, the marker fold and the file-name rule in process, each
+    phrase held equal to the daemon's `tests/test_messagebox.py:_run_o`; group P,
+    sending a file (the exact upload headers and body, NFC names, a 0-byte file,
+    local refusals with no hub request, the features gate, the upload status
+    map, no redirect, a malformed upload answer, a file truncated after `fstat`,
+    an early 413 with a lingering close, the transfer cap)
+    `tests/test_messagebox.py:_run_p`; group Q, fetching one (the target path
+    and modes, `existing`, a different file at the target, a leftover `.part`,
+    symlinked or loose directories, a tampered download, a name too long for the
+    file system, no ack, the deadline) `tests/test_messagebox.py:_run_q`; and new
+    rows in A and H (the `fetch` enum, an empty `file` refused, a malformed or
+    marker-named inbound `file` dropped and logged once, a folded-marker text
+    rejected);
   - and group S, the stub hub itself: controls that a stub which refused or
     accepted everything could not pass `tests/test_messagebox.py:_run_s`.
 - **`messagebox_hook`** runs the hook as a real `python3 -I` subprocess against
@@ -592,7 +745,16 @@ Two suites, both written red first. Their case counts are written once, in
     project (C11);
   - end-to-end runs with the real server and the stub hub, old and new daemon:
     the hub sees `enqueued`, and a peer with a project reaches the model as
-    `other:Soul@elsewhere` (H2) `tests/test_messagebox_hook.py:_run_h`.
+    `other:Soul@elsewhere` (H2) `tests/test_messagebox_hook.py:_run_h`;
+  - group I, R-0116 files: the exact file line, the neutralised name, the hub's
+    no-reply hint, a malformed `file` rejected whole beside a valid one framed,
+    a folded-marker text rejected, a forged `<<peer-file` line neutralised in
+    any folded spelling, and an end-to-end file sent, framed and fetched
+    `tests/test_messagebox_hook.py:_run_i`.
+
+R-0116 moved `messagebox` from 194 to 246 (235 with the plan's rows, then the
+code-mode review's fix round) and `messagebox_hook` from 96 to 104, every new
+row run red first.
 
 **What the stub hub models** `tests/_stub_messagebox_hub.py:StubHub`. It is
 in-memory, on `127.0.0.1:0`, and implements the six `POST` routes `register`,
@@ -616,10 +778,26 @@ as `name[:project][@host]`. Both share:
   `fetched` `tests/_stub_messagebox_hub.py:_apply_ack`;
 - poll batches and text caps;
 - `replyTo` routed by identity;
-- its own copy of the hub's text rule
+- its own copy of the hub's text rule, folded markers included
   `tests/_stub_messagebox_hub.py:hub_text_problem`;
 - per-route fault injection: status, redirect, drop, slow, unknown peer and raw
   bytes `tests/_stub_messagebox_hub.py:_make_handler`.
+
+`StubHub(new=True, files=True)` is the R-0072 daemon on top: `features` gains
+`files`, and two more routes appear, 404 on any other stub. Upload checks the
+bearer, one decimal `Content-Length` (411), the `X-Upload-Name`, `X-Peer-Id` and
+key headers (400) with the name judged by an independent port of the daemon's
+rule `tests/_stub_messagebox_hub.py:hub_file_name_problem`, then answers 413
+over `file_max` or `file_quota` without reading the body, and a refusal sent
+before the body ends in a lingering close. Get answers the bytes with the
+daemon's head. `send` binds an unbound `fileId` of the sender once, `poll`
+carries the `file` meta, and `send_as_hub` queues a file from `hub@ai-soul`
+`tests/_stub_messagebox_hub.py:StubHub.send_as_hub`. The file routes have
+fault kinds of their own: `early` (upload: the status before the body is
+read, then the lingering close), `tamper` (get: override `sha=`, `length=` or
+`body=`, and send extra `headers=` pairs after the usual head), `stall` (get:
+the head and `after` bytes, then a pause) and `drip` (get: the body, or upload:
+the whole answer, one byte per interval) `tests/_stub_messagebox_hub.py`.
 
 It never stores the raw token, only whether it was accepted, plus the set of
 `Authorization` values seen, so a suite row can prove the token stayed home.
@@ -639,7 +817,8 @@ hosts. How a new server joins those tables is [[adding-an-mcp-server]].
 - **Plain `http` to any host is accepted.** `_check_hub_url` requires only the
   scheme, a host and the absence of userinfo, query and fragment
   `Scripts/mcp-messagebox.py:_check_hub_url`. Over `http` the bearer token and
-  every message travel in clear. Nothing restricts `http` to loopback.
+  every message travel in clear, and since R-0116 so does every file's content,
+  both ways (plan review F3). Nothing restricts `http` to loopback.
 - **No client-side send rate limit.** Sending is bounded only by the text limits
   and the hub's own answers. The stub models queue and peer caps as 409, but what
   the real hub enforces is outside this repo.
@@ -669,6 +848,36 @@ hosts. How a new server joins those tables is [[adding-an-mcp-server]].
 - **The real hub's identity rules are not gated here.** Takeover,
   `name-taken` for a live legacy row and the reserved names are modelled by the
   stub; the agreement with ai-soul is by contract, not by test.
+- **Any locally readable file can be sent.** `file` takes any absolute path the
+  model names; there is no allowlist (contract S-L3). A prompt-injected session
+  can attach SSH keys under `~/.ssh/`, the hub token file itself
+  (`MESSAGEBOX_TOKEN_FILE`) or the Claude Code credentials under `~/.claude/`,
+  and send them to the user's own peers `Scripts/mcp-messagebox.py:open_upload`.
+- **A fetched file lands in the session cwd**, which is often a git work tree,
+  where a later `git add -A` can commit it by accident (review F6 of the plan).
+- **`.claude` is created `0700` when absent**; an existing one is judged only
+  for being the user's directory and for not being other-writable without the
+  sticky bit (refused then), so a common `0755` project `.claude` is accepted
+  `Scripts/mcp-messagebox.py:fetch`.
+- **Empty `messagebox/<msgId>` directories can remain** after a refused or
+  failed fetch; only the `.part` file is cleaned up.
+- **A session whose cwd is in a git tree is addressed `name:project`**, the
+  project being the repo's name (see "The project (R-0074)" above), so the peer
+  that fetches and the address a sender types both follow the repo.
+- **The https branch of the transfer client is not exercised** by the tests:
+  the stub hub is plain `http` on loopback `Scripts/mcp-messagebox.py:_connection`.
+- **Some code points in the rule tables are written through `chr()` on
+  purpose**, so that no invisible or separator character appears literally in
+  the source `Scripts/_mcp_spool.py:_JS_SPACE`
+  `Scripts/_mcp_spool.py:file_name_reason`.
+- **The name and marker rules are a hand port of ai-soul's** and can drift from
+  it: Python 3.9's Unicode tables are older than Node's ICU, and
+  `re.IGNORECASE` is not full case folding (the fold fails closed, the code
+  comment says why) `Scripts/_mcp_spool.py:_spool_marker_fold`. A stored name the
+  client's rule refuses drops only the `file`, logged once.
+- **A legal name near the file system's component limit may not be
+  fetchable**, because `<name>.part` is longer; that is `file_refused` with
+  nothing left behind.
 
 ## Related
 
@@ -681,6 +890,8 @@ hosts. How a new server joins those tables is [[adding-an-mcp-server]].
 - [[pack]]: the board client whose member and project follow this server's
   `MESSAGEBOX_NAME` / `MESSAGEBOX_PROJECT`.
   [[security-review-20261204-073002]]: the R-0074 code-mode review.
+  [[security-review-20261205-144033]] and [[security-review-20261205-160000]]:
+  the R-0116 plan-mode and code-mode reviews.
 - [[0024-pure-python-39-and-the-stdlib]]: why all three files are stdlib-only.
   [[0012-the-transport-tier-diverged]]: why the cancel arm is hand-written per
   server.
