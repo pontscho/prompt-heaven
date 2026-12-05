@@ -2219,6 +2219,30 @@ def _b64_text(content: str) -> Optional[str]:
         return None
 
 
+_NATURAL_SPLIT_RE = re.compile(r"([0-9]+)")
+
+
+def _natural_path_key(path: str) -> tuple:
+    """The documents' sort key: per '/' component the runner's out/ walk
+    order (Scripts/mcp-sandbox.py _natural_key, a hand copy of its rule) --
+    ASCII digit runs compared as numbers by length after leading zeros, then
+    digits (no int(), so no size limit), the runs between them as strings,
+    the raw component breaking a tie -- and the raw path last, so the order
+    is total and deterministic. re.split alternates text and digit runs, so
+    a str only ever meets a str and a tuple a tuple."""
+    comps = []
+    for comp in path.split("/"):
+        parts: List[Any] = []
+        for i, part in enumerate(_NATURAL_SPLIT_RE.split(comp)):
+            if i % 2:
+                digits = part.lstrip("0")
+                parts.append((len(digits), digits))
+            else:
+                parts.append(part)
+        comps.append((tuple(parts), comp))
+    return (tuple(comps), path)
+
+
 def _sanitize_run_result(res: dict, meta: Optional[dict] = None) -> dict:
     """The runner's raw result -> what the model reads (decision 7,
     Contract item 6), unframed (KD-10 reversed by user decision): a status
@@ -2306,7 +2330,7 @@ def _sanitize_run_result(res: dict, meta: Optional[dict] = None) -> dict:
     omitted = len(out_files) - len(shown)
     tail = ([f"[{omitted} more out file(s) not shown]"] if omitted > 0
             else [])
-    docs.sort(key=lambda pair: pair[0])
+    docs.sort(key=lambda pair: _natural_path_key(pair[0]))
     if docs:
         names = ", ".join("out/" + _web_clean(p, "").replace("\n", " ")
                           for p, _b in docs)

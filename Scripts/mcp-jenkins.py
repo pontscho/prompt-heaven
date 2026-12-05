@@ -944,9 +944,11 @@ def _err(message: str, /, **extra) -> dict:
     ordinary parameter `_require_config`'s `_err(..., message=...)` raised
     TypeError on every unconfigured call, so the configuration error was never
     once answered — the last-resort guard answered the TypeError instead.
+
+    `message` is applied LAST: an `error=` among the extras would otherwise
+    overwrite the marker the caller passed.
     """
-    payload = {"error": message}
-    payload.update(extra)
+    payload = {**extra, "error": message}
     return {"__payload__": payload}
 
 

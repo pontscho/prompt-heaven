@@ -1679,6 +1679,19 @@ class Messagebox:
         with self.lock:
             if self.terminal is not None:
                 return
+            # owner.json first, from locals: info() reads the state below
+            # without the lock, so it must not say registered while the file
+            # the hook trusts is still missing. A failed write is logged and
+            # the registration still stands, as before.
+            try:
+                # C-9: the live-session mod sends the instanceKey only when both
+                # are here and features holds "superseded"
+                _write_atomic(self.spool_fd, "owner.json", _strict_dumps({
+                    "instanceKey": self.instance_key, "ccPid": self.owner.pid,
+                    "ccStart": self.owner.start, "peerId": peer_id,
+                    "features": list(features)}).encode("utf-8"))
+            except OSError:
+                log.warning("owner.json could not be written")
             self.peer_id, self.name, self.need_register = peer_id, name, False
             self.features = list(features)
             self.keyed = "superseded" in features
@@ -1686,15 +1699,6 @@ class Messagebox:
                 self.poll_s = min(max(poll_ms, POLL_MIN_MS), POLL_MAX_MS) / 1000.0
             self.hub_ok = True
             self.last_error = None
-            try:
-                # C-9: the live-session mod sends the instanceKey only when both
-                # are here and features holds "superseded"
-                _write_atomic(self.spool_fd, "owner.json", _strict_dumps({
-                    "instanceKey": self.instance_key, "ccPid": self.owner.pid,
-                    "ccStart": self.owner.start, "peerId": peer_id,
-                    "features": list(self.features)}).encode("utf-8"))
-            except OSError:
-                log.warning("owner.json could not be written")
 
     def _poll(self) -> None:
         with self.lock:

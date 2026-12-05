@@ -879,6 +879,27 @@ def group_unconfigured(suite):
                          "configuration error, its `message` prose kept beside `error`"])
 
 
+def group_err_marker(suite):
+    """`_err(message, **extra)` built `{"error": message}` and then
+    `update(extra)`, so an `error=` among the extras overwrote the marker the
+    caller passed as the message. The positional message must win."""
+    problems = []
+    try:
+        mod = H.load_module_from_path("param_contract_jenkins_err",
+                                      H.repo_path("Scripts", "mcp-jenkins.py"))
+        payload = mod._payload(mod._err("x", error="y", detail="d"))
+        if payload.get("error") != "x":
+            problems.append("_err('x', error='y') carries error %r" % (payload.get("error"),))
+        if not mod._is_error(payload):
+            problems.append("_err('x', error='y') is not flagged as an error: %r" % (payload,))
+        if payload.get("detail") != "d":
+            problems.append("the other extras were lost: %r" % (payload,))
+    except Exception as exc:  # noqa: BLE001 -- recorded as the finding
+        problems.append("raised %s: %s" % (type(exc).__name__, exc))
+    suite.record("B", "jenkins-err-message-wins-over-extra-error", problems,
+                 detail=["an `error=` extra never overwrites _err's positional message"])
+
+
 # ---------------------------------------------------------------------------
 # Group D -- hygiene
 # ---------------------------------------------------------------------------
@@ -908,6 +929,7 @@ def run(opts=None):
         check_host(suite, row)
     group_judged_keys(suite)
     group_unconfigured(suite)
+    group_err_marker(suite)
     group_controls(suite)
     group_hygiene(suite, before, pyc_before)
     suite.print_summary()

@@ -2237,6 +2237,72 @@ def _run_n(suite, fx):
         return problems, ()
     _guard(suite, GRP_N, "N11 F4: a register answer that lands after the terminal state changes nothing and writes no owner.json", terminal_wins_the_register_race)
 
+    def owner_json_before_registered():
+        mod = _mod()
+        problems = []
+        work = tempfile.mkdtemp(prefix="n12-", dir=fx.base)
+        os.chmod(work, 0o700)
+        box = mod.Messagebox(mod.config_from_env({}))
+        box.owner = mod.Owner(os.getpid(), START_S, "cli", "/work/proj")
+        box.base_name, box.host, box.project = "proj", "h", ""
+        box.spool_fd = os.open(work, os.O_RDONLY)
+        box.need_register = True
+        peer = "pe_" + "B" * 22
+
+        class Hub:
+            def post(self, route, body, timeout):
+                return {"peerId": peer, "name": "proj", "pollMs": 3000,
+                        "staleMs": 90000, "project": "", "features": ["project", "superseded"]}
+        box.hub = Hub()
+        seen = []
+        saved = mod._write_atomic
+
+        def observe(fd, name, data):
+            if name == "owner.json":
+                # info() is lock-free: what a concurrent caller could read now
+                hub = box.info()["hub"]
+                seen.append((hub["registered"], box.peer_id, box.keyed))
+            return saved(fd, name, data)
+        mod._write_atomic = observe
+        try:
+            box._register()
+            if not seen:
+                problems.append("owner.json was never written")
+            for registered_now, peer_now, keyed_now in seen:
+                if registered_now or peer_now is not None or keyed_now:
+                    problems.append("at the owner.json write info says registered %r, peer_id %r, keyed %r"
+                                    % (registered_now, peer_now, keyed_now))
+            try:
+                with open(os.path.join(work, "owner.json"), encoding="utf-8") as fh:
+                    owner = json.load(fh)
+            except (OSError, ValueError) as exc:
+                owner = {}
+                problems.append("owner.json unreadable: %s" % type(exc).__name__)
+            if owner.get("peerId") != peer or owner.get("features") != ["project", "superseded"] \
+                    or owner.get("instanceKey") != box.instance_key or owner.get("ccPid") != os.getpid():
+                problems.append("owner.json %r" % (owner,))
+            if not box.info()["hub"]["registered"] or box.peer_id != peer or not box.keyed:
+                problems.append("after the write: registered %r peer_id %r keyed %r"
+                                % (box.info()["hub"]["registered"], box.peer_id, box.keyed))
+            # a failed write keeps today's rule: logged, the registration still stands
+            box2 = mod.Messagebox(mod.config_from_env({}))
+            box2.owner, box2.spool_fd, box2.need_register = box.owner, box.spool_fd, True
+            box2.base_name, box2.host, box2.project = "proj", "h", ""
+            box2.hub = Hub()
+
+            def fail(fd, name, data):
+                raise OSError("planted")
+            mod._write_atomic = fail
+            box2._register()
+            if not box2.info()["hub"]["registered"] or box2.peer_id != peer:
+                problems.append("a failed owner.json write undid the registration: %r"
+                                % (box2.info()["hub"],))
+        finally:
+            mod._write_atomic = saved
+            os.close(box.spool_fd)
+        return problems, ()
+    _guard(suite, GRP_N, "N12 owner.json is written before the session reports registered; a failed write still registers", owner_json_before_registered)
+
 
 # ---------------------------------------------------------------------------
 # F. secrets and redirects

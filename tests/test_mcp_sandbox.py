@@ -2998,6 +2998,106 @@ def _run_d(suite, fx):
         return problems + more, lines
     _guard(suite, GRP_D, "D7 linux-egress-socket-argv-golden", linux_endpoint)
 
+    def sbx_cap_mirrors():
+        """R-0098: the runner's _SBX_READ_CAP / _SBX_EXEC_CAP are hand
+        copies of sbx's _READ_CAP / _EXEC_CAP, read off sbx as TEXT (no
+        import, no side effect)."""
+        mod = _argv_mod()
+        with open(SBX, encoding="utf-8") as fh:
+            text = fh.read()
+        problems = []
+        lines = []
+        for sbx_name, mine in (("_READ_CAP", "_SBX_READ_CAP"),
+                               ("_EXEC_CAP", "_SBX_EXEC_CAP")):
+            m = re.search(r"^%s = (\d+)$" % sbx_name, text, re.M)
+            want = int(m.group(1)) if m else None
+            got = getattr(mod, mine, None)
+            if want is None:
+                problems.append("sbx has no %s = <int> line" % sbx_name)
+            elif got != want:
+                problems.append("runner %s %r != sbx %s %d"
+                                % (mine, got, sbx_name, want))
+            lines.append("%-14s: sbx %r, runner %r" % (mine, want, got))
+        return problems, lines
+    _guard(suite, GRP_D, "D8 sbx-read-and-exec-caps-mirrored", sbx_cap_mirrors)
+
+    def _cap_plan(mod, extra):
+        py = _interpreters(full=False)["python3"]
+        spec = mod.InterpreterSpec(name="python3", path=py["path"],
+                                   extra_reads=tuple(extra))
+        return mod.plan_interpreter(spec, None)
+
+    def plan_over_read_cap():
+        """R-0098: a plan needing more --read paths than sbx takes is a
+        PlanError naming the count and the cap, raised by plan_interpreter
+        (before any spawn); its _reason (the not-ready / startup reason)
+        names the cap too. Exactly at the cap still plans."""
+        mod = _argv_mod(("plan_interpreter", "PlanError", "_reason"))
+        cap = getattr(mod, "_SBX_READ_CAP", 256)
+        problems = []
+        base = _cap_plan(mod, ())
+        room = cap - len(base.reads)
+        if room < 1:
+            return ["the bare plan already holds %d reads" % len(base.reads)], []
+        extra = ["/nonexistent/r098/r%04d" % i for i in range(room)]
+        try:
+            at = _cap_plan(mod, extra)
+            if len(at.reads) != cap:
+                problems.append("at the cap: %d reads, want %d"
+                                % (len(at.reads), cap))
+        except Exception as exc:              # noqa: BLE001 -- the finding
+            problems.append("exactly %d reads refused: %s: %s"
+                            % (cap, type(exc).__name__, exc))
+        over = extra + ["/nonexistent/r098/over"]
+        reason = ""
+        try:
+            plan = _cap_plan(mod, over)
+            problems.append("%d reads planned without a refusal (%d in the "
+                            "plan)" % (cap + 1, len(plan.reads)))
+        except mod.PlanError as exc:
+            reason = mod._reason(exc)
+            text = str(exc)
+            if str(cap + 1) not in text or str(cap) not in text \
+                    or "read" not in text:
+                problems.append("the refusal does not name the count and "
+                                "the cap: %r" % text)
+            if "cap of %d" % cap not in reason:
+                problems.append("the not-ready reason does not name the "
+                                "cap: %r" % reason)
+        return problems, ["base reads  : %d" % len(base.reads),
+                          "reason      : %s" % reason]
+    _guard(suite, GRP_D, "D9 plan-over-sbx-read-cap-refused",
+           plan_over_read_cap)
+
+    def plan_over_exec_cap():
+        """R-0098: the exec half. A config cannot reach 33 execs (the plan
+        holds at most four), so the runner's cap is lowered under the plan's
+        count for this case and restored: the check must be there and name
+        the count and the cap."""
+        mod = _argv_mod(("plan_interpreter", "PlanError"))
+        problems = []
+        base = _cap_plan(mod, ())
+        if not hasattr(mod, "_SBX_EXEC_CAP"):
+            return ["the runner has no _SBX_EXEC_CAP"], []
+        saved = mod._SBX_EXEC_CAP
+        low = len(base.execs) - 1
+        mod._SBX_EXEC_CAP = low
+        try:
+            plan = _cap_plan(mod, ())
+            problems.append("%d execs planned under a cap of %d"
+                            % (len(plan.execs), low))
+        except mod.PlanError as exc:
+            text = str(exc)
+            if "exec" not in text or str(len(base.execs)) not in text \
+                    or "cap of %d" % low not in text:
+                problems.append("the refusal does not name the count and "
+                                "the cap: %r" % text)
+        finally:
+            mod._SBX_EXEC_CAP = saved
+        return problems, ["base execs  : %d" % len(base.execs)]
+    _guard(suite, GRP_D, "D10 plan-over-sbx-exec-cap-refused",
+           plan_over_exec_cap)
+
 
 # ---------------------------------------------------------------------------
 # N: the egress proxy (in-process; stub resolver and connector, no network)
@@ -6727,6 +6827,42 @@ def _run_h(suite, fx):
         return problems, ["collected   : %s" % sorted(got)]
     _guard(suite, GRP_H, "H28 outfile-cap-counts-source-bytes",
            outfiles_cap_counts_source_bytes)
+
+    def outfiles_natural_order():
+        """H29: out/ files are walked in NATURAL order (digit runs compared
+        as integers), so p1..p12 under max_out_files 5 keep p1..p5 in that
+        order, not byte order's p1, p10, p11, p12, p2; the cut is still
+        reported as truncated."""
+        mod = _h_mod()
+        cfg = _h_cfg(mod, fx, "h29")
+        limits = cfg.limits._replace(max_out_files=5)
+        root = _Root(mod, cfg.work_root)
+        problems = []
+        res = None
+        try:
+            name, wd_fd = mod.create_workdir(root.root_fd)
+            try:
+                out = os.path.join(root.path, name, "out")
+                for i in range(1, 13):
+                    _write(os.path.join(out, "p%d" % i), b"x")
+                res = mod.collect_out(wd_fd, limits)
+            finally:
+                os.close(wd_fd)
+            _remove_ok(mod, root, name, "workdir", problems)
+            problems.extend(root.residue())
+        finally:
+            root.close()
+            root.scrub()
+        files, truncated = res
+        order = [f["path"] for f in files]
+        want = ["p%d" % i for i in range(1, 6)]
+        if order != want:
+            problems.append("kept %r, want %r" % (order, want))
+        if truncated is not True:
+            problems.append("truncated %r, want True" % (truncated,))
+        return problems, ["kept        : %s" % order]
+    _guard(suite, GRP_H, "H29 outfiles-natural-order-under-the-file-cap",
+           outfiles_natural_order)
 
 
 # H23's session: the leader forks one member that leaves the leader's group

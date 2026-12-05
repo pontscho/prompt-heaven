@@ -3206,11 +3206,31 @@ def _read_out_file(fd: int, budget: int) -> Optional[bytes]:
         chunks.append(chunk)
 
 
+_NATURAL_SPLIT_RE = re.compile(r"([0-9]+)")
+
+
+def _natural_key(name: str) -> tuple:
+    """A total, deterministic natural-sort key: ASCII digit runs compare as
+    numbers (by length after leading zeros, then digits -- no int(), so no
+    size limit), the runs between them as the original strings, and the raw
+    name breaks a tie (p01 / p1). re.split alternates text and digit runs,
+    so a str is only ever compared with a str and a tuple with a tuple."""
+    parts: List[Any] = []
+    for i, part in enumerate(_NATURAL_SPLIT_RE.split(name)):
+        if i % 2:
+            digits = part.lstrip("0")
+            parts.append((len(digits), digits))
+        else:
+            parts.append(part)
+    return (tuple(parts), name)
+
+
 def _out_names(dir_fd: int, budget: int) -> Tuple[List[str], bool]:
     """At most *budget* entry names of the directory *dir_fd*, sorted in
-    reverse (the walk pops from the end), and whether more were there (Q1:
-    the listing stops at the budget while scandir yields; only the bounded
-    list is sorted)."""
+    reverse natural order (the walk pops from the end, so out/ is collected
+    p1, p2, ... p10 and the file / byte caps keep the first ones), and
+    whether more were there (Q1: the listing stops at the budget while
+    scandir yields; only the bounded list is sorted)."""
     names: List[str] = []
     cut = False
     with os.scandir(dir_fd) as it:
@@ -3219,7 +3239,7 @@ def _out_names(dir_fd: int, budget: int) -> Tuple[List[str], bool]:
                 cut = True
                 break
             names.append(entry.name)
-    names.sort(reverse=True)
+    names.sort(key=_natural_key, reverse=True)
     return names, cut
 
 
@@ -4745,6 +4765,13 @@ _VERSION_MAX = 120
 _REASON_MAX = 200
 # M0:5: /bin/sh opens it on every invocation on darwin.
 _DARWIN_SELECT_SH = "/private/var/select/sh"
+# R-0098: declared hand copies of sbx's _READ_CAP / _EXEC_CAP (sbx refuses
+# more --read / --exec entries than this as a usage error). build_sbx_argv
+# emits one flag per plan entry, so plan_interpreter refuses an over-cap
+# plan itself, naming the count and the cap, before any spawn. Pinned equal
+# to sbx's constants by tests/test_mcp_sandbox.py D8.
+_SBX_READ_CAP = 256
+_SBX_EXEC_CAP = 32
 
 # Per interpreter: the flags after its path (argv_prefix), the stdin-blocking
 # VSZ probe, and the self-test script (bash: builtins only -- under env={}
@@ -4944,6 +4971,12 @@ def plan_interpreter(spec: InterpreterSpec, cfg: SandboxConfig,
         _add(sig_paths, path)
     _add(execs, "/bin")
     _add(execs, "/usr/bin")
+    if len(reads) > _SBX_READ_CAP:
+        raise PlanError("the plan needs %d read paths, over sbx's cap of %d"
+                        % (len(reads), _SBX_READ_CAP))
+    if len(execs) > _SBX_EXEC_CAP:
+        raise PlanError("the plan needs %d exec paths, over sbx's cap of %d"
+                        % (len(execs), _SBX_EXEC_CAP))
     # argv_prefix feeds the VSZ probe, the --version run, the self-test and
     # every run alike, so "site" reaches all of them from here.
     flags = _SITE_ARGV_FLAGS if spec.site else _ARGV_FLAGS

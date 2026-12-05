@@ -4259,6 +4259,72 @@ def _run_documents(suite, fx):
         return problems, []
     _guard(suite, GRP_M, "M15 docx-is-a-blob-resource", docx_resource)
 
+    def natural_order():
+        """M16: documents are emitted in NATURAL path order, per path
+        component, the runner's out/ walk order: page2 before page10, a
+        directory's digits compared as numbers too; ties (p01 / p1) broken
+        by the raw path so the order is total."""
+        pdf = _b64(PDF_BYTES)
+        paths = ["page10.pdf", "page2.pdf", "page1.pdf", "d10/a.pdf",
+                 "d9/a.pdf", "p1.pdf", "p01.pdf"]
+        result = _doc_wire([{"path": p, "encoding": "base64", "content": pdf}
+                            for p in paths])
+        uris = [(c.get("resource") or {}).get("uri")
+                for c in _resources(result)]
+        want = ["skill-out://doc/" + p for p in
+                ("d9/a.pdf", "d10/a.pdf", "p01.pdf", "p1.pdf",
+                 "page1.pdf", "page2.pdf", "page10.pdf")]
+        problems = []
+        if uris != want:
+            problems.append("uris %r, want %r" % (uris, want))
+        return problems, ["uris        : %r" % (uris,)]
+    _guard(suite, GRP_M, "M16 documents-in-natural-path-order", natural_order)
+
+    def natural_key_parity():
+        """M17: mcp-skill's _natural_path_key is a declared hand copy of
+        mcp-sandbox's _natural_key rule; this pins the two copies to one
+        order. Compared exactly:
+          1. single-component names: sorted(sample, key=sandbox._natural_key)
+             == sorted(sample, key=skill._natural_path_key);
+          2. '/'-joined paths: sorted by skill._natural_path_key == sorted by
+             (tuple(sandbox._natural_key(c) for c in p.split('/')), p) -- the
+             runner's walk order (names sorted per directory, depth first)
+             with the raw path as the final tie-break.
+        A CONTROL proves the comparison can fail: plain string order must
+        disagree with the sandbox key on the same sample."""
+        skill = _mod()
+        sandbox = H.load_module_from_path("mcp_sandbox_for_skill_m17",
+                                          SANDBOX_SERVER)
+        problems = []
+        ar1 = chr(0x0661)              # ARABIC-INDIC DIGIT ONE: not [0-9]
+        names = ["p1", "p2", "p10", "p01", "p001", "page2", "page10",
+                 "a1b2", "a1b10", "a01b1", "10", "9", "", "x0", "x00", "0",
+                 "00", "p99999999999999999999", "p100000000000000000000",
+                 "p" + "9" * 400, "p1" + "0" * 400, "readme", "README",
+                 "a.pdf", "a-b", "_x", "z", ar1, "p" + ar1, "p" + ar1 + "2",
+                 "p2" + ar1, " 1", "1 "]
+        want = sorted(names, key=sandbox._natural_key)
+        got = sorted(names, key=skill._natural_path_key)
+        if got != want:
+            problems.append("names: skill %r != sandbox %r" % (got, want))
+        paths = ["d9/a.pdf", "d10/a.pdf", "d10/a2", "d10/a10", "d010/a",
+                 "d10", "p1/x/2", "p1/x/10", "p1/x01/1", "a/b", "a1/b",
+                 "a/b1", "a/b01", "", "a", "a/", "a//b", ar1 + "/1"]
+
+        def runner_key(p):
+            return (tuple(sandbox._natural_key(c) for c in p.split("/")), p)
+        want = sorted(paths, key=runner_key)
+        got = sorted(paths, key=skill._natural_path_key)
+        if got != want:
+            problems.append("paths: skill %r != runner %r" % (got, want))
+        if sorted(names) == sorted(names, key=sandbox._natural_key):
+            problems.append("CONTROL: plain string order matches the "
+                            "natural key on the sample; it proves nothing")
+        return problems, ["names       : %d, paths: %d" % (len(names),
+                                                            len(paths))]
+    _guard(suite, GRP_M, "M17 natural-key-parity-with-the-runner",
+           natural_key_parity)
+
 
 # ---------------------------------------------------------------------------
 # N: the optional run parameter `inputs`

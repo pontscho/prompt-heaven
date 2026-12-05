@@ -832,11 +832,13 @@ SUITES = [
      "descriptor, cwd inside it) and refuses every other path, nothing run; "
      "and the foreign-cwd walk probes a subdirectory --config's full path",
      69),
-    # TYPED: 5 rules x 9 hosts + 1 judged-keys + 1 unconfigured + 5 control
-    # + 2 hygiene. A host that learns to refuse an unknown parameter without a
-    # row here IS the defect, so a count that moves when that roster moves is
-    # the alarm working. The unconfigured case took the count 53 -> 54, run
-    # RED first (12 of 12 jenkins functions answered a TypeError from _err).
+    # TYPED: 5 rules x 9 hosts + 1 judged-keys + 1 unconfigured + 1 _err
+    # marker + 5 control + 2 hygiene. A host that learns to refuse an unknown
+    # parameter without a row here IS the defect, so a count that moves when
+    # that roster moves is the alarm working. The unconfigured case took the
+    # count 53 -> 54, run RED first (12 of 12 jenkins functions answered a
+    # TypeError from _err). The _err marker case took it 54 -> 55, run RED
+    # first (_err('x', error='y') carried error 'y').
     ("param_contract", run_param_contract,
      "the accepted-parameter tables of the nine hosts that learned to refuse "
      "an unknown key: every callable function has a row, every key a handler "
@@ -845,7 +847,8 @@ SUITES = [
      "description name is accepted, every alias lands on an accepted key, "
      "and jenkins' injected project-scope job_path is never what is judged "
      "-- each rule proven to fire on a planted defect -- and an unconfigured "
-     "jenkins answers its configuration error from every function", 54),
+     "jenkins answers its configuration error from every function, and "
+     "jenkins' _err never lets an error= extra overwrite its message", 55),
     ("py_deps", run_py_deps,
      "pure Python 3.9 + stdlib: every non-stdlib import allowlisted and "
      "find_spec-guarded (never except ImportError), no removed stdlib module, "
@@ -986,7 +989,10 @@ SUITES = [
     # round added M19-M21 (the frame cap at its exact edge on the override
     # and the process-wide path; _MAX_FRAME, _OVERRIDE_RESPONSE_BOUND and
     # _RUNNER_OVERRIDE_RESPONSE_BOUND pinned to one value), pins that pass
-    # on arrival: 215 -> 218.
+    # on arrival: 215 -> 218. R-0098 added D8-D10 (sbx's --read / --exec
+    # caps mirrored, an over-cap plan refused by plan_interpreter naming the
+    # count and the cap) and the natural out/ order added H29 (p1..p12 under
+    # max_out_files 5 keep p1..p5), all four RED first: 218 -> 222.
     ("mcp_sandbox", run_mcp_sandbox,
      "mcp-sandbox, the sandboxed script runner: the one JSON config file "
      "(unknown keys at the top and in limits, every numeric range at its "
@@ -1011,8 +1017,11 @@ SUITES = [
      "FIFOs, the free-space precheck, the startup sweep's name rule and "
      "shared deadline, the flatten remover against chmod 000/0500/0100, "
      "uchg, deny ACEs and rename-chained deep trees, the quarantine and its "
-     "degraded cap), the sbx argv golden (darwin, linux + seccomp, the "
-     "absolute entry, the runner's two-key environment to sbx), live runs "
+     "degraded cap, out/ collected in natural order under the file cap), "
+     "the sbx argv golden (darwin, linux + seccomp, the "
+     "absolute entry, the runner's two-key environment to sbx, sbx's --read "
+     "and --exec caps mirrored and an over-cap plan refused before any "
+     "spawn), live runs "
      "(hello in python3/bash/node, a non-zero exit, the UTF-8 cut, invalid "
      "UTF-8, stdin, out/ files, cancel, an sbx refusal, an engine failure "
      "after spawned) and startup plans (every refused start, the AS limit, "
@@ -1035,7 +1044,7 @@ SUITES = [
      "untruncated for the allowlisted skill only, in-process and live; "
      "both reply bounds capped by mcp-proxy's MCP_PROXY_FRAME_LIMIT, at "
      "the exact edge, and the three 64 MiB bounds pinned to one value)",
-     218),
+     222),
     # TYPED: a fixed case table (A 9, B 10, C 6, D 8, E 5, F 14, G 4, H 6,
     # I 12, J 13, K 2, L 3 = 92), the rows of plan Steps 16, 17 and 18 (J1 is live:
     # INFO off macOS and under a nested Seatbelt, counted either way), so a
@@ -1060,6 +1069,11 @@ SUITES = [
     # dropped, a key outside the schema still refused), run RED first = 92.
     # The empty-value rule added L4-L6 (a schema key holding "" / [] / 0
     # counts as omitted; name "" is "name is required"), run RED first = 95.
+    # M16 (documents in natural path order, per component, the runner's
+    # out/ walk order) took it 152 -> 153, run RED first. M17 (the hand copy
+    # _natural_path_key held to mcp-sandbox's _natural_key over a fixed
+    # sample of names and paths) took it 153 -> 154, run RED against a
+    # temporarily altered copy (leading zeros kept) and reverted.
     ("mcp_skill", run_mcp_skill,
      "mcp-skill, the read-only skill loader: startup flags (no roots, a "
      "group-writable root, the runner URL/token pair, the --max-description "
@@ -1087,7 +1101,9 @@ SUITES = [
      "function does not read or holding its type's empty value dropped, "
      "a key outside it refused) and the produced documents (a .pdf blob and "
      "a .typ text resource block per out file, a bad .typ not emitted, "
-     "uri percent-safety, sorted) and the optional run parameter inputs "
+     "uri percent-safety, sorted in natural path order, that key held to "
+     "the runner's _natural_key) and the optional "
+     "run parameter inputs "
      "(staged as top-level files beside the bundle, an unresolved ref "
      "refused by index, flat safe unique names, strict base64, count and "
      "byte bounds shared with the bundle, never logged, the runner body cap "
@@ -1096,7 +1112,7 @@ SUITES = [
      "entry refusing start; the run's skill tier/name sent to the runner, "
      "its 64 MiB override answer cap, 128 out files shown; an image whose "
      "leading bytes do not match its extension not emitted)",
-     152),
+     154),
     # TYPED: a fixed case table (A 13, B 8, C 9, D 9, E 5, F 10, G 2, H 16,
     # I 11, J 2, K 18, L 10, M 9, N 15, O 19, P 18, Q 15, R 7, S 26, T 9 = 231): the skeleton
     # groups of plan step 3, the step 4 groups F, H, I, J, the step 5-6 groups
@@ -1188,7 +1204,9 @@ SUITES = [
      "0600 config, installed type only, host table, symlink and size, no "
      "overwrite without --force, no secret printed, no partial file)", 233),
     # TYPED: a fixed case table, written RED first (every row but group S failed
-    # on the missing server). Group S tests the stub hub itself.
+    # on the missing server). Group S tests the stub hub itself. N12
+    # (owner.json written before info() can say registered) took it
+    # 193 -> 194, run RED first.
     ("messagebox", run_messagebox,
      "mcp-messagebox, the peer-messaging client behind one messagebox_call "
      "tool, against an in-memory stub hub on loopback: the protocol envelope "
@@ -1202,8 +1220,9 @@ SUITES = [
      "write, spool hygiene and the second-server flock, bye on EOF and "
      "SIGTERM, the start-up sweep, the handler crash layers, R-0074's "
      "(name, project) identity with the old-daemon probe, takeover, "
-     "superseded and name-taken, and the stub hub's own state machine in "
-     "both daemon modes", 193),
+     "superseded and name-taken, owner.json written before the session "
+     "reports registered, and the stub hub's own state machine in "
+     "both daemon modes", 194),
     # TYPED: a fixed case table, written RED first (every row failed on the
     # missing hook). The hook is a stdlib script, not an MCP server, so no
     # fleet roster sees it.
