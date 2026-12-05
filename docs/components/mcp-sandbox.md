@@ -314,7 +314,23 @@ walked by a stdlib Mach-O reader, the Homebrew kegs it lands in, the
 plus the realpath's directory when that lies outside the system trees. The exec
 set is the interpreter's **realpath**, `/bin` and `/usr/bin`, and for a
 framework python the `Python.app` image it re-executes; a symlink hop is a read,
-never an exec `Scripts/mcp-sandbox.py:plan_interpreter`. The closure walk
+never an exec `Scripts/mcp-sandbox.py:plan_interpreter`. Since `build_sbx_argv`
+emits one `--read` / `--exec` flag per plan entry and sbx refuses more of
+either than its own caps as a usage error
+`ClaudeCode/skills/sandbox-run/scripts/sbx:_READ_CAP`
+`ClaudeCode/skills/sandbox-run/scripts/sbx:_EXEC_CAP`, the runner carries
+declared hand copies of both, `Scripts/mcp-sandbox.py:_SBX_READ_CAP` (256) and
+`Scripts/mcp-sandbox.py:_SBX_EXEC_CAP` (32), pinned equal to sbx's text by
+`mcp_sandbox:D8`, and `plan_interpreter` refuses an over-cap plan itself, before
+any spawn, with a `PlanError` naming the count and the cap ("the plan needs N
+read paths, over sbx's cap of 256", the same for exec paths) (R-0098). The
+reason therefore names the cause where sbx's usage error would have reached
+only the runner's log: at startup it is a `StartupRefusal`, later the
+interpreter's not-ready reason in `capabilities`, and a run is still refused
+`sandbox_unavailable` `Scripts/mcp-sandbox.py:_reason`. Only `extra_reads` can
+drive the read count that high; the exec set holds at most four entries, so
+the exec check is reachable only with the cap lowered, as `mcp_sandbox:D10`
+does. The closure walk
 resolves `@rpath`, `@loader_path` and `@executable_path`, skips system images and
 missing weak images, refuses a missing strong one, and scans each keg only in
 targeted image directories under a file cap
@@ -437,7 +453,14 @@ admitted by the plan cache. Every refusal is `invalid_params` naming the member.
    a replaced `out/` yields nothing, the walk is bounded in depth and entries,
    a path longer than `Scripts/mcp-sandbox.py:_OUT_PATH_MAX_BYTES` is skipped,
    each directory is listed only up to the entry bound while `scandir` yields
-   (only that bounded list is sorted, Q1), every skip sets
+   (only that bounded list is sorted, Q1), in **natural** order: ASCII digit
+   runs compare as numbers (by length after leading zeros, then digits, so no
+   `int()` and no size limit), the runs between them as strings, and the raw
+   name breaks a tie (`p01` / `p1`) `Scripts/mcp-sandbox.py:_natural_key`. The
+   list is sorted in reverse and the walk pops from its end
+   `Scripts/mcp-sandbox.py:_out_names`, so `p1` ... `p10` are collected in page
+   order and `max_out_files` and the byte budget keep the first pages, not
+   `p10` before `p2` (`mcp_sandbox:H29`). Every skip sets
    `outFilesTruncated`, the `out/` caps are the process-wide ones unless the
    run's `skill` names a `skill_out_overrides` entry, whose `max_out_bytes` and
    `max_out_files` then replace them for this run only
@@ -778,6 +801,14 @@ start), run red first (4 of 5; M14 is a no-regression guard), and its review
 round `M19`-`M21` (the cap at its exact edge on the override and the
 process-wide path, and the three 64 MiB bounds pinned to one value), pins that
 passed on arrival.
+
+R-0098 added `D8`-`D10` `tests/test_mcp_sandbox.py:_run_d`: the two cap
+mirrors read off sbx as text and compared, a plan at exactly the read cap
+planned and one over it refused with the count and the cap in both the
+`PlanError` and the not-ready reason, and the exec check proven with the cap
+lowered under the bare plan's count. The natural `out/` order added `H29`
+(`p1` ... `p12` under a `max_out_files` of 5 keep `p1` ... `p5`)
+`tests/test_mcp_sandbox.py:_run_h`. All four were run red first.
 
 Live rows are INFO off macOS and under a nested Seatbelt — detected by one
 control sbx run whose stderr carries `sandbox_apply` — counted either way

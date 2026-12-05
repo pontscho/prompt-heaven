@@ -419,8 +419,16 @@ path that is not a plain relative path is not emitted
 `Scripts/mcp-skill.py:_doc_uri`. The runner's `outFiles[].path` is relative
 to `out/` and carries no `out/` prefix (found by a live probe 2026-11-10), so
 the server neither requires nor strips one; the text label is always
-`out/<path>` (a real `out/out/x.md` reads `out/out/x.md`, uri `.../out/x.md`). Blocks are sorted by path, so a `report.pdf`
-and its `report.typ` come as a pair in a stable order. A `.typ` or `.md` that is not
+`out/<path>` (a real `out/out/x.md` reads `out/out/x.md`, uri `.../out/x.md`). Blocks are sorted by path in
+**natural** order, the runner's `out/` walk order ([[mcp-sandbox]]) applied per
+`/` component — ASCII digit runs compared as numbers, the runs between them as
+strings, the raw component breaking a tie — with the raw path last, so the
+order is total: `page2.pdf` before `page10.pdf`, `d9/` before `d10/`, and a
+`report.pdf` and its `report.typ` still come as a pair
+`Scripts/mcp-skill.py:_natural_path_key` (`mcp_skill:M16`). The key is a
+declared hand copy of `Scripts/mcp-sandbox.py:_natural_key`'s rule, declared in
+its docstring only: no gate compares the two copies, and M16 pins the resulting
+order by literal. A `.typ` or `.md` that is not
 strict UTF-8 or holds a control character besides LF, CR and TAB is not emitted;
 the text part names it on a `[out/<name> not emitted as a document: <reason>]`
 line, and it lists the emitted ones on one `[documents emitted as resources:
@@ -615,6 +623,9 @@ answer cap at the override bound plus 64 KiB pinned to the runner's
 the rest red first) and `P13`-`P16` from the security fix round (an image
 whose leading bytes miss its extension's signature, or are shorter than it,
 not emitted and said so; 3 of 4 red first, P15 a no-regression guard).
+`M16` (documents emitted in natural path order per component: `d9/a.pdf`
+before `d10/a.pdf`, `p01.pdf` before `p1.pdf`, `page2.pdf` before
+`page10.pdf`) was run red first too.
 Its
 case count is declared once, in `tests/run.py:SUITES`, and checked against the
 run; the forge target is `mcp_skill`.

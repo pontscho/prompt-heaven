@@ -23,8 +23,8 @@ sources:
   - Scripts/_mcp_zstd.py
   - tests/test_generated_region.py
 verified:
-  commit: 8b83ebf
-  date: 2026-11-16
+  commit: 0bbd343
+  date: 2026-12-04
 links:
   - scripts
   - tests
@@ -48,6 +48,8 @@ links:
   - mcp-gd
   - 0036-own-code-not-a-remote-server
   - mcp-messagebox
+  - pack
+  - 0039-a-mounted-wiki-is-read-only-and-untrusted
 ---
 
 # Generated regions
@@ -71,7 +73,9 @@ two logging regions, the OAuth client and the stdlib HTTP front it shares with
 second HTTP server that is not an MCP server, takes the two logging regions and
 the same HTTP front ([[gpu-router]]). The messagebox hook `Scripts/messagebox-hook.py`,
 the asyncRewake half of mcp-messagebox and not an MCP server, takes the spool
-source `Scripts/_mcp_spool.py` whole and nothing else ([[mcp-messagebox]]). They are targets because the generator **names them
+source `Scripts/_mcp_spool.py` whole and nothing else ([[mcp-messagebox]]). The p:pack
+board client `ClaudeCode/skills/pack/scripts/pack.py`, the first host outside
+`Scripts/`, takes the same spool source whole for its text rule ([[pack]]). They are targets because the generator **names them
 by hand** `Scripts/amalgamate.py:DECLARED_HOSTS` — see "A host outside the glob"
 below — not because anything about them matches the server glob.
 
@@ -477,7 +481,14 @@ model, so the hook must judge a message by exactly the rules the server judged
 it by, and both must find the owning session the same way. The source holds that
 contract once: the owner walk `Scripts/_mcp_spool.py:_find_owner`, the text rule
 `Scripts/_mcp_spool.py:unsafe_text_reason` and the record check one function
-serves for both sides `Scripts/_mcp_spool.py:_valid_message`. The JSON source
+serves for both sides `Scripts/_mcp_spool.py:_valid_message`. Since R-0074
+(`5857bcf`) a sender's `from` may carry a `project`, either `''` or the name
+grammar, checked inline on `_NAME_RE` rather than through `_valid_name`, whose
+1-64 length would refuse the empty project; the hook's strict mode accepts
+exactly `{name, host}` or `{name, project, host}`, and the server keeps `project`
+when it rebuilds `from`. A third host, the p:pack board client
+`ClaudeCode/skills/pack/scripts/pack.py` (`24bc918`), takes the source whole for
+its text rule only (below, "A host outside the glob"). The JSON source
 was the nearest home and the wrong question again: it owns how a JSON-RPC frame
 is enveloped and parsed, and this one what a file on disk must look like, so its
 strict parser is its own `Scripts/_mcp_spool.py:_parse_strict` rather than a
@@ -864,8 +875,8 @@ exactly `_rows_note` over the real canonical text, and `host-indent-from-tokens`
 that the tab-indented servers are exactly `mcp-forge.py` and `mcp-webfetch.py`
 `tests/test_generated_region.py:group_tabs`, and — in the same case — that the
 two search scripts and `fetch.py` among the declared hosts
-`Scripts/amalgamate.py:DECLARED_HOSTS` are tab-indented, and `llm-router.py` and
-`gpu-router.py` are space hosts. A block added to a source moves that set or
+`Scripts/amalgamate.py:DECLARED_HOSTS` are tab-indented, and `llm-router.py`,
+`gpu-router.py`, `messagebox-hook.py` and `pack.py` are space hosts. A block added to a source moves that set or
 fails there. The websocket source was written for the rule from the start: its tab
 host was the DDG search script, so every one of its blocks fits one call per
 physical line, the request built by appending rather than as one bracketed list,
@@ -1154,10 +1165,20 @@ sites; a cloned repository controls it byte for byte) — now parse through
 an over-long-integer body, the run lifting 3.11+'s own digit limit so the lax
 code cannot pass on the interpreter's refusal
 `tests/test_generated_region.py:STRICT_SITES`
-`tests/test_generated_region.py:group_strict_sites`. Six rows remain, each with
-its reason. Five are not peer input at all — a checked-in or self-written file
+`tests/test_generated_region.py:group_strict_sites`. The rows that remain each
+carry their reason, and none is a peer's bytes: a checked-in or self-written file
 (wiki's `docs/measurements.json`, tshark's saved config, webfetch's cache), the
-proxy operator's config, purity's private regex worker. The sixth is
+proxy operator's config, purity's private regex worker, and the second pass over
+an operator- or tier-owned config text that `_strict_loads` already accepted, made
+only to refuse duplicate keys `Scripts/mcp-gd.py:_refuse_duplicate_keys_parse`
+`Scripts/mcp-sandbox.py:_refuse_duplicate_keys_parse`
+`Scripts/mcp-skill.py:_refuse_duplicate_keys_parse`. mcp-wiki's owner
+`--mounts-file` (`535ea8e`, [[0039-a-mounted-wiki-is-read-only-and-untrusted]])
+is a row too, because it parses with the same three strict hooks plus a
+duplicate-key `object_pairs_hook` rather than through `_strict_loads`
+`Scripts/mcp-wiki.py:_load_mounts_file`; it is nevertheless DRIVEN in
+`STRICT_SITES` like the peer sites, a `NaN` or an over-long integer disabling
+persistence with the hook's own reason. The one row that stays lax is
 `mcp-inspect`'s `_v_json`, whose job is to report the stdlib parser's own
 verdict, so it stays lax on purpose (`NaN` is still OK there) but bounded: an
 integer literal over `JSON_INT_LITERAL_LIMIT` characters is refused before

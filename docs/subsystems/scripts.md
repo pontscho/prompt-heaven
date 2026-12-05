@@ -3,13 +3,13 @@ name: scripts
 type: subsystem
 status: active
 title: Scripts & MCP Servers
-description: The standalone scripts in Scripts/ -- the MCP servers (mcp-messagebox and its spool hook among them) and the canonical sources their generated regions come from, the llm-router, gpu-router and mcp-proxy HTTP fronts, the requirements.yaml task utilities, the fetch.py browser-like fetcher, and the shell scripts behind restartable sessions.
+description: The standalone scripts in Scripts/ -- the MCP servers (mcp-messagebox and its spool hook among them) and the canonical sources their generated regions come from, the llm-router, gpu-router and mcp-proxy HTTP fronts, the requirements.yaml task utilities, the fetch.py browser-like fetcher, the shell scripts behind restartable sessions, and the statusline.py status line.
 sources:
   - Scripts
   - Scripts/context-guard.sh
 verified:
-  commit: 8ace8a2
-  date: 2026-11-12
+  commit: 0bbd343
+  date: 2026-12-04
 links:
   - overview
   - mcp-proxy
@@ -51,6 +51,8 @@ links:
   - 0036-own-code-not-a-remote-server
   - mcp-messagebox
   - 0040-a-worktree-is-a-per-call-root
+  - 0039-a-mounted-wiki-is-read-only-and-untrusted
+  - pack
 ---
 
 # Scripts & MCP Servers
@@ -61,7 +63,8 @@ sources their shared helpers are generated from `Scripts/amalgamate.py`, the
 single-URL fetcher ("fetch.py" below), two HTTP servers that are
 not MCP servers, the LLM router ("LLM router" below) and the GPU app
 supervisor ("GPU router" below), and the shell scripts
-behind a restartable session ("Restartable sessions" below). The servers share that
+behind a restartable session ("Restartable sessions" below), and a Claude Code
+status-line command ("Status line" below). The servers share that
 plumbing by generation rather than import; the canonical sources, the
 rules deciding what may be a shared block, and the copies deliberately left in
 place are [[generated-regions]].
@@ -254,11 +257,11 @@ loop became thirteen in the first place.
 | Script | Server | Domain |
 |--------|--------|--------|
 | `Scripts/mcp-purity.py` | mcp-purity | File ops: list, search, read, write; `clang_tidy`; clangd / luals semantic navigation only under `--clangd` / `--luals` |
-| `Scripts/mcp-forge.py` | mcp-forge | `project-forge.yaml` build targets; `params.project_root` on any function moves one call to a git worktree exactly one level under the served root's `.claude/worktrees/` (a `.git` regular file, no symlink, no `..`), held in a per-call local so the served root is never rebound `Scripts/mcp-forge.py:_select_project_root` `Scripts/mcp-forge.py:handle_forge_call` ([[0040-a-worktree-is-a-per-call-root]]) |
+| `Scripts/mcp-forge.py` | mcp-forge | `project-forge.yaml` build targets; `params.project_root` on any function moves one call to a git worktree exactly one level under the served root's `.claude/worktrees/` (a `.git` regular file, no symlink, no `..`), held in a per-call local so the served root is never rebound `Scripts/mcp-forge.py:_select_project_root` `Scripts/mcp-forge.py:handle_forge_call` ([[0040-a-worktree-is-a-per-call-root]]); a `cwd` inside another forge project refuses the whole call `Scripts/mcp-forge.py:_foreign_forge_config`, and an undefined `${env.X}` is a per-target error rather than an empty string `Scripts/mcp-forge.py:_undefined_env_refs` (`de8e595`) |
 | `Scripts/mcp-git.py` | mcp-git | Git operations |
 | `Scripts/mcp-lldb.py` | mcp-lldb | LLDB debugger integration |
 | `Scripts/mcp-context7.py` | mcp-context7 | Context7 documentation lookup |
-| `Scripts/mcp-wiki.py` | mcp-wiki | Wiki freshness / reindex / search / page reads over `docs/` |
+| `Scripts/mcp-wiki.py` | mcp-wiki | Wiki freshness / reindex / search / page reads over `docs/`; `mount` adds any absolute directory of wiki pages as a named, read-only, untrusted instance the read functions take through a `wiki` param `Scripts/mcp-wiki.py:_MountRegistry` ([[0039-a-mounted-wiki-is-read-only-and-untrusted]]) |
 | `Scripts/mcp-inspect.py` | mcp-inspect | Read-only host/process/network inspection, file digests, syntax validation, markdown outline (`md_outline`) |
 | `Scripts/mcp-webfetch.py` | mcp-webfetch | URL fetching (GET/HEAD/POST; verified TLS by default, Chrome emulation opt-in) with HTML→Markdown extraction, disk cache, opt-in host-bound cookie-jar sessions |
 | `Scripts/mcp-jenkins.py` | mcp-jenkins | Jenkins CI: jobs, builds, console + stage logs, artifacts, queue, test reports |
@@ -283,6 +286,12 @@ are generated from `Scripts/_mcp_httpfront.py` into it, into the LLM router's
 `Scripts/llm-router.py:_RouterHttpServer` and into gpu-router's
 `Scripts/gpu-router.py:_SdHttpServer`, each keeping declared adaptations
 ([[0029-the-http-front-is-a-domain]]; see "LLM router" and "GPU router" below).
+All three hand-write the same lingering close: after a refusal sent before the
+request body was read (a 413, 415 or 405), and only when the request was
+authenticated, the host shuts down its write side and discards the body under a
+byte and time bound before it closes, so the client reads the refusal rather
+than a reset that breaks its body write; a pre-auth refusal never makes it read `Scripts/mcp-proxy.py:_linger` `Scripts/llm-router.py:_linger`
+`Scripts/gpu-router.py:_linger` (`c699ee2`, `323b66c`, `e3a15a5`).
 
 `Scripts/mcp-search.py` (`search_call`: web search over DDG lite and Bing, code
 search over grep.app) is the other live server outside the table: it is **not
@@ -372,7 +381,11 @@ registered yet: the smoke check runs each as unregistered
   `/peers/*` routes, writing each inbound message into a private per-session
   spool. It is configured only by its `MESSAGEBOX_*` environment, always starts,
   and fails closed into an inactive state `info` explains
-  `Scripts/mcp-messagebox.py:_activate`. The smoke row sets
+  `Scripts/mcp-messagebox.py:_activate`. Since R-0074 (`5857bcf`) a peer is
+  `(name, project)`: `MESSAGEBOX_NAME` and `MESSAGEBOX_PROJECT`, the project
+  otherwise derived from the git toplevel, and the hook frames a sender as
+  `NAME:PROJECT@HOST`. A tool result's text is rendered as Markdown fields while
+  its `structuredContent` stays JSON (`5772c10`). The smoke row sets
   `MESSAGEBOX_DISABLE=1` so a test run never registers a real session
   `Scripts/_mcp_smoke_test.py:SERVERS`. Its other half,
   `Scripts/messagebox-hook.py`, reads only that spool and hands the messages to
@@ -437,7 +450,11 @@ Four things about the predicate are decisions, not details:
   so 25 handler sites rendered *as* errors and reported `isError: False`. One
   predicate read by both the renderer and the transport makes that shape
   impossible; converting the 25 sites would only have made it *currently*
-  absent.
+  absent. The key the predicate reads is also the last one `_err` writes: its
+  extras are spread first and `error` after them, so an `error=` passed among
+  the extras can no longer overwrite the message the caller gave
+  `Scripts/mcp-jenkins.py:_err` (`param_contract`'s
+  `jenkins-err-message-wins-over-extra-error`, red first).
 - **An action that did not happen is a failure; a question answered with
   "none" is a success.** This is what stops the sign inverting on the rebound.
   `lldb_list_sessions` reporting no active sessions, `gdc_status` reporting
@@ -697,8 +714,11 @@ session bound to an explicit list of exact host names; `fetch` with
 `session=<id>` then runs on that session's one `_ChSession`, so its cookie jar
 carries a multi-step login across calls, and `session_close` drops it
 `Scripts/mcp-webfetch.py:handle_session_open`, `Scripts/mcp-webfetch.py:handle_session_close`.
-The live count, the host-list length and the idle timeout are fixed constants,
-not caller-sized `Scripts/mcp-webfetch.py:SESSION_MAX_LIVE`; one call at a time
+The live count, the host-list length, the idle timeout and an absolute lifetime
+cap counted from `session_open` and never refreshed are fixed constants, not
+caller-sized `Scripts/mcp-webfetch.py:SESSION_MAX_LIVE`
+`Scripts/mcp-webfetch.py:SESSION_MAX_LIFETIME`; on a session call a `cookies`
+name the jar already holds is refused before anything is sent; one call at a time
 runs on a session, a concurrent one refused as busy without waiting
 `Scripts/mcp-webfetch.py:_session_acquire`. The registry is the module's one
 mutable global besides the decoders' lazy state `Scripts/mcp-webfetch.py:McpServer`.
@@ -726,8 +746,10 @@ nothing in `Scripts/_mcp_chrome.py` changed:
   reach the log, and the cache still never stores a Set-Cookie.
 
 The decision, the alternatives rejected, the security review and the declared
-limits (a port- and scheme-agnostic host set, the session id as a bearer, no
-absolute lifetime cap) are [[0037-a-session-is-an-explicit-host-set]]. The rows
+limits (a port- and scheme-agnostic host set, the session id as a bearer) are
+[[0037-a-session-is-an-explicit-host-set]]; its addendum records the lifetime cap
+and the duplicate-name refusal (`66e2731`), which closed what the decision had
+left declared. The rows
 live in the `mcp_chrome` suite ([[tests]]) `tests/test_mcp_chrome.py`.
 
 ### What `purity_call`'s ignore filter will and will not hide
@@ -1592,7 +1614,10 @@ in flight, and a request for another app swaps the resident child out
 streams through a bounded queue, and a client that leaves closes the upstream
 and kills nothing `Scripts/gpu-router.py:_sd_abort_plan`. The supervisor kills
 a child's whole process group and verifies it gone before an unload answers
-`Scripts/gpu-router.py:Supervisor`. Every route needs a bearer token, and the
+`Scripts/gpu-router.py:Supervisor`. Each child's merged stdout and stderr is
+read into the router's log, and an opt-in `embed_capable` llm app has its
+embeddings and rerank answered by another resident, READY `embed_capable` app
+instead of a swap `Scripts/gpu-router.py:_sd_embed_retarget`. Every route needs a bearer token, and the
 routes are one allowlisted table `Scripts/gpu-router.py:ROUTES`. Its intended
 clients are the LLM router's `sdcpp` and `rawllm` kinds, which send the router
 token as `Authorization: Bearer` `Scripts/llm-router.py:_rt_cfg_backend`. It is a
@@ -1615,7 +1640,9 @@ Claude Code session in a loop through the `safranek` launcher, exports `CLAUDE_L
 the process ends; every round's prompt resumes from the newest checkpoint session
 `Scripts/claude-loop.sh`. With `--entity NAME` (`[a-z0-9-]`) a loop resumes from
 its own `.claude/tmp/checkpoint-NAME.md` and uses its own restart flag, so
-several loops in one repo do not touch each other's checkpoint. `Scripts/context-guard.sh` is the Claude Code hook that
+several loops in one repo do not touch each other's checkpoint; it also exports
+the name as `CLAUDE_LOOP_ENTITY` (unset without `--entity`), which mcp-messagebox
+and the p:pack client read when choosing the session's peer name ([[mcp-messagebox]], [[pack]]). `Scripts/context-guard.sh` is the Claude Code hook that
 decides *when*, and `Scripts/loop-restart.sh` is what the model runs to end the
 round.
 
@@ -1689,3 +1716,20 @@ a restart rather than the end of the loop, which is why a plain `/exit` or Ctrl-
 stops `Scripts/claude-loop.sh` instead of restarting it. The guard's PreToolUse
 refusal exists because a subagent running `loop-restart.sh` would find the same
 ancestor and kill the main session mid-step.
+
+## Status line: `statusline.py`
+
+`Scripts/statusline.py` (`078a677`) is a Claude Code status-line command: it
+reads the session JSON on stdin and prints one line -- `user@host:cwd-basename`,
+then the git branch (a short sha when detached) and the context size in tokens
+with its share of the CONTEXT GUARD limit, then a PR/MR link when the session
+carries one `Scripts/statusline.py:build`. The limit is read from
+`CLAUDE_CTX_LIMIT` with the same 250000 default as `Scripts/context-guard.sh`
+`Scripts/statusline.py:_ctx_limit`, so the percentage and the guard agree. The
+branch comes from `.git/HEAD`, following a worktree's `gitdir:` file, without a
+subprocess, because the command is re-run on every update and a running one is
+cancelled by the next `Scripts/statusline.py:_git_head`. Control characters are
+stripped from every field, a non-http(s) PR URL is shown as plain text, colour is
+dropped under `NO_COLOR`, and every failure degrades to a shorter line: the
+script never prints a traceback and always exits 0 `Scripts/statusline.py:main`.
+Where it is registered is a per-user settings fact with no in-repo anchor.

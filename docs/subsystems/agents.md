@@ -7,13 +7,14 @@ description: Delegate-able sub-agents invoked via the Task tool to keep the main
 sources:
   - ClaudeCode/agents
 verified:
-  commit: 2c3e9e5
-  date: 2026-10-16
+  commit: 0bbd343
+  date: 2026-12-04
 links:
   - overview
   - skills
   - 0022-a-someday-maybe-is-a-roadmap-item
   - 0038-the-lsp-backends-are-opt-in
+  - 0040-a-worktree-is-a-per-call-root
 ---
 
 # Minion Agents
@@ -45,6 +46,22 @@ file prohibits `start_build`, `run_and_wait`, `replay_build` and `cancel_build`,
 because a CI run is an outward-facing action on shared infrastructure
 `ClaudeCode/agents/minion-bug-hunter.md` `ClaudeCode/agents/minion-watson.md`.
 
+Two routing rules are written into many prompts at once rather than into one.
+**purity's semantic functions are conditional.** Every minion that routes symbol
+work to purity's clangd- or luals-backed functions says they work only when
+mcp-purity was launched with `--clangd` / `--luals`, and that on the first
+`LSP backend '...' is disabled` refusal it does not retry but falls back to
+`search_for_pattern` / `find_file` plus Read and notes the fallback
+`ClaudeCode/agents/minion-explorer.md` `ClaudeCode/agents/minion-code-verifier.md`
+([[0038-the-lsp-backends-are-opt-in]]). **A worktree is named on every forge
+call.** The three minions that build and test -- `minion-builder`, `minion-mason`
+and `minion-bug-hunter` -- pass `project_root` with the worktree's path on every
+`forge_call` when their working directory is a git worktree under
+`<repo>/.claude/worktrees/<name>`, because a `cwd` there is refused and without
+it forge builds the main checkout rather than their changes
+`ClaudeCode/agents/minion-builder.md` `ClaudeCode/agents/minion-mason.md`
+`ClaudeCode/agents/minion-bug-hunter.md` ([[0040-a-worktree-is-a-per-call-root]]).
+
 ## Roster
 
 | Agent | Role |
@@ -70,9 +87,13 @@ because a CI run is an outward-facing action on shared infrastructure
 
 The delegation heuristic lives in `ClaudeCode/CLAUDE.md`: build/test ->
 `minion-builder`; >~3 read/search calls on one topic -> `minion-explorer`;
-non-obvious failure -> `minion-watson`; plan written -> `minion-inspector-plan`
+non-obvious failure -> `minion-watson`; a reported bug to be fixed end-to-end ->
+`minion-bug-hunter`; plan written -> `minion-inspector-plan`
 then `minion-inspector-security-officer`; implementation finished ->
-`minion-inspector-implementation` then `minion-inspector-security-officer`. The
+`minion-inspector-implementation` then `minion-inspector-security-officer`;
+external information -> `minion-web-explorer` (quick) or `minion-deep-researcher`
+(deep). The same file requires every builder, mason or bug-hunter brief to state
+how much testing the change needs, a full suite run being the exception. The
 planning chain is written by `minion-feature-planner` (implementation plan) then
 `minion-task-planner` (the task YAML, `requirements.yaml` by default); the `p:code-review` / `p:branch-review`
 pipeline fans out `minion-code-reviewer` (one per lens) into `minion-code-verifier`

@@ -8,8 +8,8 @@ sources:
   - README.md
   - ClaudeCode/CLAUDE.md
 verified:
-  commit: 575d201
-  date: 2026-10-06
+  commit: 0bbd343
+  date: 2026-12-04
 links:
   - skills
   - agents
@@ -52,8 +52,11 @@ each command was migrated into a skill under `ClaudeCode/skills/` — see [[skil
 ## Entry points for a newcomer
 
 - `README.md` — the one-line project purpose.
-- `ClaudeCode/CLAUDE.md` — the minion delegation rules and coding mandates that
-  govern every Claude Code session using this repo.
+- `ClaudeCode/CLAUDE.md` — the minion delegation rules (the decision heuristic
+  for when to stop and delegate, and the rule that every builder / mason /
+  bug-hunter brief states how much testing the change needs, a full suite run
+  being the exception) and the coding mandates that govern every Claude Code
+  session using this repo; which minion does what is [[agents]].
 - `ClaudeCode/README.md` — the full plan -> task -> implement workflow.
 - `ClaudeCode/ARCHITECTURE.md` — the canonical rulebook for the three layers and
   the depth-2 sub-agent nesting ceiling; the reasoning behind it is

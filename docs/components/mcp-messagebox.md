@@ -300,6 +300,14 @@ with jitter `Scripts/mcp-messagebox.py:_cycle`:
   final name and the poll interval. The server clamps that interval between
   `Scripts/mcp-messagebox.py:POLL_MIN_MS` and `Scripts/mcp-messagebox.py:POLL_MAX_MS`
   and writes `owner.json` into the spool `Scripts/mcp-messagebox.py:_register`.
+  **The file comes first**: `_register` writes `owner.json` from the register
+  answer's locals and only then assigns the registered state (peer id, name,
+  features, poll interval), because `info` reads that state without the lock
+  `Scripts/mcp-messagebox.py:Messagebox.info` and must not say `registered`
+  while the file the hook trusts is still missing. A failed write is logged and
+  the registration still stands (`messagebox:N12`). The order holds only on
+  this side: the hub has already recorded the registration before `owner.json`
+  exists, and nothing local can close that window.
   **The `instanceKey` is fresh at every process start and never read back from
   `owner.json`**: an MCP restart is a new process, and an R-0074 hub (as the
   stub models it) lets it take over its own (name, project) row of the same
@@ -436,7 +444,7 @@ and is named by hand in `Scripts/amalgamate.py:DECLARED_HOSTS`. It runs as
 | File | Written by | Meaning |
 |---|---|---|
 | `mcp.lock` | server | held under `flock` for the server's life. A second server for the same session is refused `Scripts/mcp-messagebox.py:_open_spool` |
-| `owner.json` | server, after every successful register, atomically and under the server lock | `instanceKey`, `ccPid`, `ccStart`, `peerId` and `features` (the register answer's list, `[]` when legacy). The hook delivers only while it names the hook's own pid and start `Scripts/messagebox-hook.py:owner_json_names`. The server never reads the key back; ai-soul's live-session mod reads `instanceKey` and `features` from it `Scripts/mcp-messagebox.py:_register` |
+| `owner.json` | server, after every successful register, atomically and under the server lock, before the session reports `registered` | `instanceKey`, `ccPid`, `ccStart`, `peerId` and `features` (the register answer's list, `[]` when legacy). The hook delivers only while it names the hook's own pid and start `Scripts/messagebox-hook.py:owner_json_names`. The server never reads the key back; ai-soul's live-session mod reads `instanceKey` and `features` from it `Scripts/mcp-messagebox.py:_register` |
 | `<msgId>.seen` | server | the receive claim (empty) |
 | `<msgId>.json` | server | a received, undelivered message |
 | `<msgId>.delivered` | hook (rename) | handed to the model |
@@ -564,7 +572,9 @@ Two suites, both written red first. Their case counts are written once, in
   - concurrency and cancel `tests/test_messagebox.py:_run_l`;
   - group N, R-0074: the old-daemon 400 probe and the legacy latch, the keyed
     protocol (the key on poll, send and bye only), `name:project` addressing,
-    takeover, `superseded` and `name-taken` `tests/test_messagebox.py:_run_n`;
+    takeover, `superseded` and `name-taken`, and N12, `owner.json` written
+    before `info` can say registered, with a failed write still registering
+    `tests/test_messagebox.py:_run_n`;
   - and group S, the stub hub itself: controls that a stub which refused or
     accepted everything could not pass `tests/test_messagebox.py:_run_s`.
 - **`messagebox_hook`** runs the hook as a real `python3 -I` subprocess against

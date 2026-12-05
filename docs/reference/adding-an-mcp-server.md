@@ -17,10 +17,11 @@ sources:
   - tests/test_generated_region.py:STRICT_JSON_EXCEPTIONS
   - project-forge.yaml
 verified:
-  commit: cef0940
-  date: 2026-11-01
+  commit: 0bbd343
+  date: 2026-12-04
 links:
   - scripts
+  - mcp-gd
   - tests
   - generated-regions
   - mcp-skill
@@ -52,7 +53,9 @@ skipped. The worked example throughout is `Scripts/mcp-skill.py`, added in
 touches ([[mcp-skill]], [[mcp-sandbox]]).
 
 All forge targets below are `build.syntax` or `test.<suite>` in `project-forge.yaml`;
-every `test.<suite>` target is `python3 tests/run.py <suite>` and `requires: [syntax]`.
+every `test.<suite>` target `requires: [syntax]`, and every one but
+`test.amalgamate_check` (which runs `python3 -B Scripts/amalgamate.py --check`) is
+`python3 tests/run.py <suite>`.
 
 ## A. Build the server
 
@@ -89,7 +92,7 @@ already covers). The marker set a pool server carries, as in `Scripts/mcp-skill.
 | `_mcp_logging.py` | `_LOG_VALUE_WIDTH, _LOG_KEYS_SHOWN, _log_value` |
 | `_mcp_logging.py` | `_configure_logging` |
 | `_mcp_json.py` | `JSON_INT_LITERAL_LIMIT, _json_no_constant, _json_finite_float, _json_bounded_int, _strict_loads, _strict_dumps, _json_error_window, _ensure_dict` |
-| `_mcp_dispatch.py` | `_did_you_mean, _unknown_params_refusal` |
+| `_mcp_dispatch.py` | `_did_you_mean, _unknown_params_refusal, _missing_function_refusal` |
 | `_mcp_concurrency.py` | `MAX_INFLIGHT_REQUESTS` |
 | `_mcp_json.py` (indented inside `McpServer`) | `_result, _error` |
 
@@ -135,7 +138,12 @@ fleet gate covers a new config reader.
 (`Scripts/mcp-skill.py:ACCEPTED`) and the generated
 `Scripts/_mcp_dispatch.py:_unknown_params_refusal`: an unknown key is refused with a
 pointer that never resolves ([[0030-point-at-the-near-miss-never-resolve-it]]).
-`arguments` and `params` may arrive as JSON strings; booleans go through
+The dispatcher also calls `Scripts/_mcp_dispatch.py:_missing_function_refusal`, so a
+call that names no function yet carries params, a stray key or (on a short-form
+host) `p` is refused and only a truly empty call keeps the status banner; and before
+that it refuses a non-string `function` (`7`, `true`, `[]`, `{}`) with "function must
+be a string" in its own error shape, as `Scripts/mcp-skill.py:handle_skill_call`
+does. `arguments` and `params` may arrive as JSON strings; booleans go through
 `_bool_param`. Add a `_resolve_aliases` only if the server really has aliases, and
 then the same parameter spelled twice is refused, not chosen
 ([[0015-ambiguity-is-the-defect]]). *Proof:* `test.smoke` (the near-miss and alias
@@ -148,8 +156,10 @@ reply the server built, VERBATIM or SEQUENCE only with the reason written beside
 *Skipped:* `every-registered-server-declares-a-ceiling`
 `tests/test_mcp_footprint.py:undeclared_ceiling` fails — but only once the smoke
 row says `registered: True`. An unregistered server is exempt, which is why
-mcp-skill and mcp-sandbox carry no such constant today: the gate turns red the day
-either is registered.
+mcp-skill, mcp-sandbox and mcp-messagebox carry no such constant today: the gate
+turns red the day any of them is registered. mcp-gd, unregistered too, declares
+one anyway `Scripts/mcp-gd.py:DEFAULT_MAX_ANSWER_CHARS` ([[mcp-gd]]), which is the
+better habit for a new server.
 
 **8. Writes and binary data.** No fleet gate covers a new writer. The precedents:
 webfetch's `save_to` resolves the target by realpath and contains it in
@@ -168,16 +178,30 @@ fixtures under `.claude/tmp/`, any peer faked on loopback. *Proof:* `test.<x>`.
 
 **10. The smoke harness.** Add a row to `Scripts/_mcp_smoke_test.py:SERVERS`:
 `{"file", "tool", "args", "registered"}`, plus `forced_exc_code` if the server
-refuses a non-object `params` as `-32602` before any handler (mcp-skill does). Then
-the near-miss rows: `Scripts/_mcp_smoke_test.py:NEAR_MISS_FUNCTION` always;
+refuses a non-object `params` as `-32602` before any handler (mcp-skill does), and
+`env` if the launch needs a controlled environment (mcp-messagebox's row strips
+every `MESSAGEBOX_*` variable and sets `MESSAGEBOX_DISABLE=1`, so a harness run can
+never register at a real hub). A server that needs a config FILE names a placeholder
+token in `args` that every launch path replaces with a file generated from one pure
+text helper, as `Scripts/_mcp_smoke_test.py:SANDBOX_CONFIG_TOKEN` and
+`Scripts/_mcp_smoke_test.py:GD_CONFIG_TOKEN` do (`run_server` and
+`tests/test_mcp_footprint.py:probe_argv` each learn the new token). Then the
+near-miss rows: `Scripts/_mcp_smoke_test.py:NEAR_MISS_FUNCTION` always;
 `Scripts/_mcp_smoke_test.py:NEAR_MISS_PARAM` iff the source carries the
 `Unknown params for` sentence; `Scripts/_mcp_smoke_test.py:DOCUMENTED_CALL` iff it
 is a later parameter refuser (every new one is); and
 `Scripts/_mcp_smoke_test.py:ALIAS_COLLISION` iff the source defines
-`_resolve_aliases`. mcp-skill has the first three and no alias row.
-*Proof:* `test.smoke`. *Skipped:* the coverage checks in
-`Scripts/_mcp_smoke_test.py:near_miss_checks` and
-`Scripts/_mcp_smoke_test.py:alias_collision_checks` fail. Worse, with no SERVERS row
+`_resolve_aliases`. mcp-skill has the first three and no alias row. The
+missing-function probe needs a row only when the host reads the `f` / `p` short
+forms (`Scripts/_mcp_smoke_test.py:MISSING_SHORT_FORM`) or lets its status call
+carry neutral params such as `max_answer_chars`
+(`Scripts/_mcp_smoke_test.py:MISSING_NEUTRAL`); the non-string-function probe
+needs none. *Proof:* `test.smoke`. *Skipped:* the coverage checks in
+`Scripts/_mcp_smoke_test.py:near_miss_checks`,
+`Scripts/_mcp_smoke_test.py:missing_function_checks` and
+`Scripts/_mcp_smoke_test.py:alias_collision_checks` fail, and
+`Scripts/_mcp_smoke_test.py:nonstring_function_checks` fails a dispatcher that
+crashes or answers the banner on a non-string `function`. Worse, with no SERVERS row
 smoke never starts the server, and mcp_footprint and name_existence, which read the
 same table, never see it.
 
