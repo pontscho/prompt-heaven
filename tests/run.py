@@ -834,23 +834,29 @@ SUITES = [
      "descriptor, cwd inside it) and refuses every other path, nothing run; "
      "and the foreign-cwd walk probes a subdirectory --config's full path",
      69),
-    # TYPED: 5 rules x 9 hosts + 1 judged-keys + 1 unconfigured + 1 _err
+    # TYPED: 5 rules x 10 hosts + 1 judged-keys + 1 unconfigured + 1 _err
     # marker + 5 control + 2 hygiene. A host that learns to refuse an unknown
     # parameter without a row here IS the defect, so a count that moves when
     # that roster moves is the alarm working. The unconfigured case took the
     # count 53 -> 54, run RED first (12 of 12 jenkins functions answered a
     # TypeError from _err). The _err marker case took it 54 -> 55, run RED
-    # first (_err('x', error='y') carried error 'y').
+    # first (_err('x', error='y') carried error 'y'). Adding mcp-webfetch as
+    # the tenth host (one of ADR 0030's six original refusers, its two tables
+    # ACCEPTED_FETCH_PARAMS / ACCEPTED_SESSION_PARAMS rebuilt per function)
+    # took it 55 -> 60: its 5 rule rows. First run red 5 of 5, but only on the
+    # instrument (bs4 missing at load, now stubbed for the load); with the
+    # host loaded, no contract row was red -- webfetch's tables held.
     ("param_contract", run_param_contract,
      "the accepted-parameter tables of the nine hosts that learned to refuse "
-     "an unknown key: every callable function has a row, every key a handler "
+     "an unknown key, and of mcp-webfetch: every callable function has a "
+     "row, every key a handler "
      "reads (followed through its helpers, by AST) is accepted, nothing "
      "accepted goes unread, every parameter the host's skill and tool "
      "description name is accepted, every alias lands on an accepted key, "
      "and jenkins' injected project-scope job_path is never what is judged "
      "-- each rule proven to fire on a planted defect -- and an unconfigured "
      "jenkins answers its configuration error from every function, and "
-     "jenkins' _err never lets an error= extra overwrite its message", 55),
+     "jenkins' _err never lets an error= extra overwrite its message", 60),
     ("py_deps", run_py_deps,
      "pure Python 3.9 + stdlib: every non-stdlib import allowlisted and "
      "find_spec-guarded (never except ImportError), no removed stdlib module, "

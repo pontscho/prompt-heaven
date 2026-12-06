@@ -8,6 +8,9 @@ the generated `_unknown_params_refusal` block (Scripts/_mcp_dispatch.py),
 against a per-function table it owns, `ACCEPTED_PARAMS`. The decision is ADR
 0030's deferred Alternative 5, taken by the user: a host must complain, and
 complain sensibly enough that the model can work out what was wrong.
+mcp-webfetch, one of ADR 0030's six original refusers, is held to the same
+rules: its two tables (ACCEPTED_FETCH_PARAMS, ACCEPTED_SESSION_PARAMS) are
+rebuilt into one row per function the way its dispatcher picks them.
 
 A refusal has one failure mode worse than the silence it replaces: a FALSE
 refusal of a parameter that works today. A table is written by hand, so it can
@@ -54,6 +57,7 @@ import ast
 import os
 import re
 import sys
+import types
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -426,6 +430,30 @@ def forge_rows(mod):
     return roots, spellings
 
 
+def webfetch_table(mod):
+    """mcp-webfetch keeps two tables, not one ACCEPTED_PARAMS: the session
+    functions' own rows, and ACCEPTED_FETCH_PARAMS for every other function
+    (fetch and its aliases get, wget, curl). The dispatcher picks with
+    `ACCEPTED_SESSION_PARAMS.get(function, ACCEPTED_FETCH_PARAMS)`, so the
+    table it judges by is rebuilt here the same way, one row per primary."""
+    return {fn: set(mod.ACCEPTED_SESSION_PARAMS.get(fn, mod.ACCEPTED_FETCH_PARAMS))
+            for fn in mod._PRIMARY_FUNCTIONS}
+
+
+def webfetch_rows(mod):
+    table = webfetch_table(mod)
+    roots, spellings = {}, {}
+    for row in table:
+        handler = mod.HANDLERS.get(row)
+        if handler is not None:
+            roots[row] = [(handler.__name__, handler.__code__.co_varnames[0])]
+    for spelling, handler in mod.HANDLERS.items():
+        spellings[spelling] = next((r for r in table if mod.HANDLERS.get(r) is handler), None)
+        if spellings[spelling] is None:
+            roots[spelling] = [(handler.__name__, handler.__code__.co_varnames[0])]
+    return roots, spellings
+
+
 def lldb_dispatch_for(mod):
     # `offset` is honoured only by the line-pageable functions, and the policy
     # table that says which is the host's own (CAP_POLICY), so it is read, not
@@ -512,6 +540,20 @@ HOSTS = [
          ("luals_symbol_change_impact", "relative_path"):
              "purity_call's parameter; this handler never scoped by path",
      }},
+    # One of ADR 0030's six original refusers (hand-written sentence, two
+    # tables, no _unknown_params_refusal block). Joined so its tables are held
+    # to its handlers like the nine; it has no skill, so its tool description
+    # is the documentation. Its PEP 723 deps are absent from a bare python3,
+    # so they are stubbed for the load (no handler runs in this suite).
+    {"file": "mcp-webfetch.py",
+     "stub_imports": {"bs4": ("BeautifulSoup",), "markdownify": ("markdownify",)},
+     "table": webfetch_table,
+     "rows": webfetch_rows,
+     "every": {"max_answer_chars"},
+     # The error-path reply ceiling, read for every function.
+     "every_roots": [("handle_webfetch_call", "params")],
+     "aliases": "PARAM_ALIASES",
+     "docs": [("attr", "WEBFETCH_CALL_TOOL")]},
 ]
 
 
@@ -598,18 +640,49 @@ def rule_aliases(table, aliases):
 # Group A -- per host
 # ---------------------------------------------------------------------------
 
+def load_host(label, path, stub_imports):
+    """The host module by path. `stub_imports` maps a third-party module the
+    host imports at load time to the names it takes from it; each gets an
+    inert stand-in for the load only (the pattern of
+    tests/test_webfetch_roots.py:load_webfetch), since no handler runs here."""
+    missing = object()
+    saved = dict((n, sys.modules.get(n, missing)) for n in stub_imports)
+    for name, attrs in stub_imports.items():
+        stub = types.ModuleType(name)
+        for attr in attrs:
+            setattr(stub, attr, None)
+        sys.modules[name] = stub
+    try:
+        return H.load_module_from_path("param_contract_" + label.replace("-", "_"), path)
+    finally:
+        for name, old in saved.items():
+            if old is missing:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = old
+
+
 def check_host(suite, row):
     label = row["file"][len("mcp-"):-len(".py")]
     path = H.repo_path("Scripts", row["file"])
     problems_load = []
     try:
-        mod = H.load_module_from_path("param_contract_" + label.replace("-", "_"), path)
+        mod = load_host(label, path, row.get("stub_imports", {}))
         with open(path, encoding="utf-8") as fh:
             source = fh.read()
     except Exception as exc:  # noqa: BLE001 -- recorded as the finding
         mod, source = None, ""
         problems_load.append("does not load: %s: %s" % (type(exc).__name__, exc))
-    table = dict(getattr(mod, TABLE, None) or {}) if mod is not None else {}
+    if mod is None:
+        table = {}
+    elif "table" in row:
+        try:
+            table = dict(row["table"](mod))
+        except Exception as exc:  # noqa: BLE001 -- recorded as the finding
+            table = {}
+            problems_load.append("its table does not build: %s: %s" % (type(exc).__name__, exc))
+    else:
+        table = dict(getattr(mod, TABLE, None) or {})
     if mod is not None and not table:
         problems_load.append("defines no %s table" % TABLE)
     g = "A"
