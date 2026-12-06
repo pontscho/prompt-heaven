@@ -370,3 +370,12 @@ The 2026-11-11 declared limit "The function type is not part of this check" is s
 ### Declared limit: a stray top-level key beside a known function
 
 mcp-skill alone refuses a top-level key other than `function` and `params` once the function is known (`3564a6c`, recorded in the 2026-11-12 addendum of [[0032-a-runner-behind-a-proxy]]), with this ADR's pointer and without hoisting the key `Scripts/mcp-skill.py:_stray_top_level`. Elsewhere such a key is still ignored -- mcp-sandbox, for one, reads only `function` and `params` `Scripts/mcp-sandbox.py:handle_sandbox_call` -- and the fleet has not been audited for it. The 2026-10-08 rule that a host must complain about a parameter it drops covers keys inside `params`, not beside it.
+
+## Addendum (2026-12-06): mcp-webfetch joins param_contract as its tenth host
+
+The gap was found while adding `max_length` as an alias of `max_answer_chars` in `0c29ba0`. mcp-webfetch, one of the six original refusers, is now a `param_contract` host: its two tables `ACCEPTED_FETCH_PARAMS` and `ACCEPTED_SESSION_PARAMS` are rebuilt into one table per function, `get`, `wget` and `curl` map to `fetch`, and `bs4` and `markdownify` are stubbed for the load `tests/test_param_contract.py:webfetch_table` `tests/test_param_contract.py:load_host`. The count is now 5 rules times 10 hosts, 55 to 60 `tests/run.py:SUITES`. The first run was red 5 of 5 on the instrument alone (bs4 missing at load); with the host loaded every rule passed and `Scripts/mcp-webfetch.py` was not changed.
+
+### Declared limits, updated
+
+- **Supersedes, for webfetch only,** the limit that the six original refusers' tables are outside param_contract. The other five still are.
+- **R3 proves nothing for webfetch.** The doc reader extracts no parameter from webfetch's tool description, whose prose is not in one of the five shapes it knows, so the docs row is green without checking anything.

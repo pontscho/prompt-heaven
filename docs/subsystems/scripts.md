@@ -637,7 +637,9 @@ ceiling or the trailing `[showing rows …; offset=N]` note: both are emitted by
 pager that the report and the raw reply now share
 `Scripts/mcp-webfetch.py:_paged_reply`, because a silently severed body is
 indistinguishable from a complete one, and an uncapped 5 MB document would cost
-more context than a whole session's tool descriptions.
+more context than a whole session's tool descriptions. The ceiling also answers
+to `max_chars`, `max_output_chars` and, since `0c29ba0`, `max_length`, the
+reference fetch server's name for the same limit `Scripts/mcp-webfetch.py:PARAM_ALIASES`.
 
 `show_headers=true` widens the header block from the seven
 `Scripts/mcp-webfetch.py:_NOTABLE_HEADERS` to every header the response carried;

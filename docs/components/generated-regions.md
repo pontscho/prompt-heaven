@@ -435,7 +435,8 @@ they sit beside cannot ([[0015-ambiguity-is-the-defect]], Option 7). The
 accepted-name tables stay hand-written for the same reason: which parameters a
 function reads is the host's own fact, and `tests/test_param_contract.py` holds
 each `ACCEPTED_PARAMS` table to the keys its handlers read and its documentation
-names; the two runners' tables are not among its hosts
+names, mcp-webfetch's two tables among them since it joined as the tenth
+host; the two runners' tables are not among its hosts
 `tests/test_param_contract.py:HOSTS`. A
 suggestion never resolves: `context_chars` is pointed at `context_lines` and
 still refused. The hosts that refuse an unknown parameter take the pointer
