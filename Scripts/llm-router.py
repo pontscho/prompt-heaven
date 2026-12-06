@@ -2987,6 +2987,13 @@ class ResponsesProfile(NamedTuple):
     # "[image omitted]" (the pre-vision behaviour). The list form is documented for the OpenAI
     # Responses API and used by the Codex CLI's own image tool outputs; NOT measured live here.
     output_parts: bool = True
+    # Trailing, defaulted. False (codex): the route's max_output_tokens option is never sent -- the
+    # ChatGPT backend refuses a caller-supplied output cap (oh-my-pi's codex transformer deletes it);
+    # the option is still accepted at load and named once in a startup WARNING (_rt_warn_dropped_options).
+    output_cap: bool = True
+    # Trailing, defaulted. False (codex): with no effort resolved, NO reasoning object is sent (oh-my-pi's
+    # codex transformer omits it); True: a bare {"summary": "auto"} is sent, as before.
+    bare_summary: bool = True
 
 
 class Adapter:
@@ -4835,6 +4842,53 @@ def _rt_rs_error_codes() -> Dict[str, Tuple[int, str]]:
 
 _RT_RS_ERROR_CODES = _rt_rs_error_codes()
 
+# An upstream non-2xx of a Responses kind is CLASSIFIED, never echoed: the class goes to the
+# `upstream failed` WARNING line (up_reason=) and opens the client's error message. The entitlement
+# refusal is the ChatGPT backend's text for a model the account's plan does not include ("The '<model>'
+# model is not supported when using Codex with a ChatGPT account.", oh-my-pi error/flags.ts); it is
+# matched in the first _RT_RS_REFUSAL_WINDOW characters and answered with the fixed class only.
+_RT_RS_NOT_ENTITLED_RE = re.compile(r"\bmodel is not supported when using Codex with a ChatGPT account\b",
+                                    re.IGNORECASE)
+_RT_RS_NOT_ENTITLED = "model_not_entitled"
+_RT_RS_REFUSAL_WINDOW = 1024
+# Otherwise error.type, error.code and error.param, each only when it is WHOLE such a token.
+_RT_RS_REFUSAL_TOKEN_RE = re.compile(r"[a-z][a-z0-9_.]{0,63}")
+_RT_RS_REFUSAL_PHRASE = "upstream refused: "
+
+
+def _rt_rs_refusal_class(body: bytes, scrub: Callable[[str], str]) -> str:
+    """The FIXED class of an upstream non-2xx Responses body, or "".
+
+    Only a body of at most _RT_LEARN_BODY_LIMIT bytes that parses as a JSON object is read.
+    "model_not_entitled" when its message (error.message, else a string detail) matches
+    _RT_RS_NOT_ENTITLED_RE within _RT_RS_REFUSAL_WINDOW characters; otherwise error.type,
+    error.code and error.param that each fullmatch _RT_RS_REFUSAL_TOKEN_RE and that *scrub*
+    (KD-9) leaves unchanged, deduplicated, space-joined in that order. Nothing else of the body --
+    no message, no non-token value -- can reach the result."""
+    if len(body) > _RT_LEARN_BODY_LIMIT:
+        return ""
+    try:
+        obj = _rt_loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return ""
+    if not isinstance(obj, dict):
+        return ""
+    err = obj.get("error")
+    message = err.get("message") if isinstance(err, dict) else None
+    if not isinstance(message, str):
+        message = obj.get("detail")
+    if isinstance(message, str) and _RT_RS_NOT_ENTITLED_RE.search(message[:_RT_RS_REFUSAL_WINDOW]):
+        return _RT_RS_NOT_ENTITLED
+    if not isinstance(err, dict):
+        return ""
+    tokens: List[str] = []
+    for key in ("type", "code", "param"):
+        value = err.get(key)
+        if (isinstance(value, str) and _RT_RS_REFUSAL_TOKEN_RE.fullmatch(value) is not None
+                and scrub(value) == value and value not in tokens):
+            tokens.append(value)
+    return " ".join(tokens)
+
 _RT_RS_SIG_PREFIX = "lrs1."                 # a router-minted thinking signature
 _RT_RS_SIGNATURE_LIMIT = 1024 * 1024        # longest signature decoded back to encrypted_content
 _RT_RS_REASONING_CAP = 256                  # reasoning items carried back per request
@@ -4858,7 +4912,7 @@ def _rt_responses_profiles() -> Dict[str, ResponsesProfile]:
                          path="/codex/responses", oauth_provider="codex", sampling=False,
                          account_header=True, identity=True, beta="responses=experimental",
                          require_event_stream=False, line_limit=line, event_limit=event,
-                         tool_shape="function"),
+                         tool_shape="function", output_cap=False, bare_summary=False),
         ResponsesProfile(name="openai-oauth", default_base_url="https://api.openai.com",
                          path="/v1/responses", oauth_provider="openai", sampling=False,
                          account_header=False, identity=False, beta="",
@@ -4896,8 +4950,9 @@ def _rt_check_responses_profiles(profiles: Mapping[str, ResponsesProfile],
             raise RuntimeError(f"profile {key}: limits must be positive with line_limit <= event_limit")
         if row.tool_shape not in _RT_RS_TOOL_SHAPES:
             raise RuntimeError(f"profile {key}: unknown tool_shape {row.tool_shape}")
-        if not isinstance(row.output_parts, bool):
-            raise RuntimeError(f"profile {key}: output_parts must be a bool")
+        for flag in ("output_parts", "output_cap", "bare_summary"):
+            if not isinstance(getattr(row, flag), bool):
+                raise RuntimeError(f"profile {key}: {flag} must be a bool")
 
 
 _rt_check_responses_profiles(_RT_RESPONSES_PROFILES, None)
@@ -5375,7 +5430,10 @@ def _rt_rs_translate(body: dict, route: RouteSpec, backend: str,
     effort = _rt_rs_effort(body, route)
     if effort == "max":             # the client's top level; the Responses API tops out at xhigh
         effort = "xhigh"
-    out["reasoning"] = {"summary": "auto"} if effort is None else {"effort": effort, "summary": "auto"}
+    if effort is not None:
+        out["reasoning"] = {"effort": effort, "summary": "auto"}
+    elif profile.bare_summary:      # codex: no effort, no reasoning object at all
+        out["reasoning"] = {"summary": "auto"}
     verbosity = options.get("verbosity")
     if verbosity is not None:
         out["text"] = {"verbosity": verbosity}
@@ -5388,10 +5446,11 @@ def _rt_rs_translate(body: dict, route: RouteSpec, backend: str,
             cap = options.get("max_tokens_cap")
             capped = cap is not None and isinstance(max_tokens, int) and not isinstance(max_tokens, bool)
             out["max_output_tokens"] = min(max_tokens, cap) if capped else max_tokens
-    # The route's explicit max_output_tokens is sent as is, on every profile, and wins over the value
-    # derived above; absent, the body is untouched (no key on a profile without sampling).
+    # The route's explicit max_output_tokens is sent as is on every profile with output_cap (not codex:
+    # dropped there, named by the startup warning) and wins over the value derived above; absent, the
+    # body is untouched (no key on a profile without sampling).
     fixed = options.get("max_output_tokens")
-    if fixed is not None:
+    if fixed is not None and profile.output_cap:
         out["max_output_tokens"] = fixed
     return out, dropped
 
@@ -6076,6 +6135,15 @@ class ResponsesAdapter(Adapter):
         if status in (401, 403) and not row.oauth_provider:
             log.warning("upstream credential rejected: backend %s", _log_value(name))
             return mapped_status, _rt_error_body(err_type, "backend %s rejected the router's credential" % name)
+        # The fixed class (_rt_rs_refusal_class) opens the message: the entitlement refusal is answered
+        # with the phrase alone, its upstream text dropped; identifier tokens are followed by the
+        # scrubbed message as before (KD-14, KD-9).
+        refusal = _rt_rs_refusal_class(body, inbound.scrub)
+        if refusal == _RT_RS_NOT_ENTITLED:
+            return mapped_status, _rt_error_body(err_type, _RT_RS_REFUSAL_PHRASE + refusal)
+        if refusal:
+            return mapped_status, _rt_error_body(err_type, "%s%s: %s" % (_RT_RS_REFUSAL_PHRASE, refusal,
+                                                                         inbound.scrub(message)))
         return mapped_status, _rt_error_body(err_type, inbound.scrub(message))
 
     def stream_translator(self, inbound: InboundRequest) -> "ResponsesStreamTranslator":
@@ -9527,7 +9595,7 @@ class _RouterHandler(BaseHTTPRequestHandler):
                   _log_value(rec["in"]), _log_value(rec["out"]), _log_value(int((now - t0) * 1000)),
                   _log_value(up_ms), _log_value(rec["end"]), extra)
 
-    def _log_upstream_failure(self, status: int, reason: str, detail: Any = None) -> None:
+    def _log_upstream_failure(self, status: int, reason: str, detail: Any = None, up_reason: str = "") -> None:
         """The one WARNING line of an upstream failure (the default sink).
 
         status is what the client was answered (a stream: the 200 head it already got, the
@@ -9537,16 +9605,19 @@ class _RouterHandler(BaseHTTPRequestHandler):
         through _log_value, so none can forge a line (CWE-117). The one deliberate
         exception: `detail`, an upstream error EVENT's (code, scrubbed message), is
         appended by _rt_upstream_detail -- cleaned, capped and quoted -- so an operator can
-        read "server_is_overloaded" instead of a bare upstream_error_event."""
+        read "server_is_overloaded" instead of a bare upstream_error_event. `up_reason`, when
+        not empty, is a Responses non-2xx's FIXED class (_rt_rs_refusal_class: model_not_entitled
+        or identifier tokens only), appended as ` up_reason=` after up_ms."""
         rec = self._rt_rec
         now = time.monotonic()
         up_ms = 0
         if rec["up_t0"] is not None:
             up_ms = int(((rec["up_t1"] or now) - rec["up_t0"]) * 1000)
-        log.warning("upstream failed: backend=%s kind=%s route=%s endpoint=%s status=%s up_status=%s reason=%s up_ms=%s%s",
+        log.warning("upstream failed: backend=%s kind=%s route=%s endpoint=%s status=%s up_status=%s reason=%s up_ms=%s%s%s",
                     _log_value(rec["backend"]), _log_value(rec["kind"]), _log_value(rec["route"]),
                     _log_value(rec["endpoint"]), _log_value(status), _log_value(rec["up_status"]),
-                    _log_value(reason), _log_value(up_ms), _rt_upstream_detail(detail))
+                    _log_value(reason), _log_value(up_ms),
+                    (" up_reason=" + _log_value(up_reason)) if up_reason else "", _rt_upstream_detail(detail))
 
     def _precheck(self) -> Optional[str]:
         """The endpoint ("messages" | "count_tokens" | "images_generations" | "images_edits" |
@@ -9993,8 +10064,12 @@ class _RouterHandler(BaseHTTPRequestHandler):
         status, obj = adapter.json_response(inbound, up_status, up_body)
         if status >= 400:
             # An upstream non-2xx, or a 2xx whose stream failed: the status and a fixed reason,
-            # never the upstream's error text (scrubbed for the client only).
-            self._log_upstream_failure(status, "upstream_status" if not 200 <= up_status < 300 else "stream_failed")
+            # never the upstream's error text (scrubbed for the client only). A Responses kind's
+            # non-2xx adds its fixed class (_rt_rs_refusal_class) as up_reason, when there is one.
+            failed = not 200 <= up_status < 300
+            up_reason = _rt_rs_refusal_class(up_body, inbound.scrub) if failed and inbound.backend.profile else ""
+            self._log_upstream_failure(status, "upstream_status" if failed else "stream_failed",
+                                       up_reason=up_reason)
         extra = ()
         if status == 429 and re.fullmatch(r"[0-9]{1,10}", retry_after):
             extra = (("retry-after", retry_after),)
@@ -10943,6 +11018,19 @@ def _rt_login(args: argparse.Namespace) -> int:
     return 0
 
 
+def _rt_warn_dropped_options(cfg: Any) -> None:
+    """One startup WARNING per route (the default route included) whose backend's Responses profile
+    does not send its max_output_tokens option (output_cap False: codex). The option stays accepted
+    so a live config keeps loading; the line names the route and the option, never the value."""
+    routes = list(cfg.routes.values()) + ([cfg.default] if cfg.default is not None else [])
+    for route in routes:
+        backend = cfg.backends.get(route.backend)
+        row = _RT_RESPONSES_PROFILES.get(backend.profile) if backend is not None and backend.profile else None
+        if row is not None and not row.output_cap and "max_output_tokens" in route.options:
+            log.warning("route %s: option max_output_tokens is not sent to a %s backend (profile %s); "
+                        "it is ignored", _log_value(route.name), _log_value(backend.kind), _log_value(row.name))
+
+
 def main() -> None:
     if sys.argv[1:2] == ["login"]:
         sys.exit(_rt_login(_rt_login_parser().parse_args(sys.argv[2:])))
@@ -10969,6 +11057,7 @@ def main() -> None:
         # The same, for the raw-relay endpoints: queued requests behind a gpu-router hold a connection each.
         log.warning("--max-llm-requests %d is not below --max-connections %d: the raw LLM cap can not "
                     "keep chat connections free", settings.max_llm_requests, settings.max_connections)
+    _rt_warn_dropped_options(cfg)
 
     # KD-20: sweep stale writer temps under the config flock (a no-op without an
     # OAuth backend, R2-L5; a refusal is one WARNING), then the token store that

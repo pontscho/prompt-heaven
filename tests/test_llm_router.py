@@ -10803,9 +10803,11 @@ GK_CASES = (
     "tool_result image -> list output",  # K27
     "output_config.effort -> effort",    # K28
     "output_config ignored, fallback",   # K29
+    "codex: reasoning only with effort",  # K30
 )
 GK_IDS = ("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11", "K12", "K13", "K14", "K15",
-          "K16", "K17", "K18", "K19", "K20", "K21", "K22", "K23", "K24", "K25", "K26", "K27", "K28", "K29")
+          "K16", "K17", "K18", "K19", "K20", "K21", "K22", "K23", "K24", "K25", "K26", "K27", "K28", "K29",
+          "K30")
 # K28/K29, F30/F31 (Claude Code 2.1.299 capture): the client sends thinking {"type": "adaptive"} plus
 # output_config {"effort": low|medium|high|xhigh|max}; written here, never read from the module.
 GK_OC_EFFORTS = (("low", "low"), ("medium", "medium"), ("high", "high"), ("xhigh", "xhigh"), ("max", "xhigh"))
@@ -10835,8 +10837,13 @@ GK_B62 = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"   # st
 GK_CALL_HASHED_RE = re.compile(r"^call_[A-Za-z0-9]{24}$")
 GK_ANTH_HASHED_RE = re.compile(r"^toolu_lrh_[A-Za-z0-9]{22}$")
 GK_CACHE_KEY_RE = re.compile(r"^lr-[A-Za-z0-9]{24}$")
-GK_ALWAYS = (("store", False), ("stream", True), ("include", ["reasoning.encrypted_content"]),
-             ("reasoning", {"summary": "auto"}))
+GK_ALWAYS = (("store", False), ("stream", True), ("include", ["reasoning.encrypted_content"]))
+# The reasoning object when NO effort resolves: the codex profile sends none at all (oh-my-pi's codex
+# transformer deletes it, request-transformer.ts; K30), the two openai profiles keep the bare summary.
+# GK_ABSENT stands for "no reasoning key".
+GK_ABSENT = "<absent>"
+GK_NO_EFFORT_REASONING = {"codex": GK_ABSENT, "openai-oauth": {"summary": "auto"},
+                          "openai-apikey": {"summary": "auto"}}
 # The only top-level keys a translated body may carry (plan Step 9, explicit key list).
 GK_TOP_KEYS = frozenset({"model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls",
                          "store", "stream", "include", "prompt_cache_key", "reasoning", "text",
@@ -11368,6 +11375,9 @@ def group_k(suite, fixture_root):
             for key, value in GK_ALWAYS:
                 if out.get(key) != value or type(out.get(key)) is not type(value):
                     problems.append("%s: %s is %r, expected %r" % (profile, key, out.get(key), value))
+            if out.get("reasoning", GK_ABSENT) != GK_NO_EFFORT_REASONING[profile]:
+                problems.append("%s: reasoning is %r, expected %r" % (profile, out.get("reasoning", GK_ABSENT),
+                                                                     GK_NO_EFFORT_REASONING[profile]))
             if out.get("model") != GK_MODEL:
                 problems.append("%s: model %r, expected the route's %r" % (profile, out.get("model"), GK_MODEL))
             extra = sorted(set(out) - GK_TOP_KEYS)
@@ -11479,10 +11489,10 @@ def group_k(suite, fixture_root):
                 problems += more
                 if out is None:
                     continue
-                want_reasoning = {"summary": "auto"} if want is None else {"effort": want, "summary": "auto"}
-                if out.get("reasoning") != want_reasoning:
+                want_reasoning = GK_NO_EFFORT_REASONING[profile] if want is None else {"effort": want, "summary": "auto"}
+                if out.get("reasoning", GK_ABSENT) != want_reasoning:
                     problems.append("%s (%s): reasoning %r, expected %r"
-                                    % (label, profile, out.get("reasoning"), want_reasoning))
+                                    % (label, profile, out.get("reasoning", GK_ABSENT), want_reasoning))
                 if out.get("include") != ["reasoning.encrypted_content"]:
                     problems.append("%s (%s): include %r, expected it always sent" % (label, profile, out.get("include")))
             shown.append("%s -> %r" % (label, got))
@@ -12079,11 +12089,13 @@ def group_k(suite, fixture_root):
                 extra = {"output_config": {"effort": "high"}}
                 if thinking is not None:
                     extra["thinking"] = thinking
-                got, more = gk_oc_reasoning(label + " + output_config high", gk_body(user_hi, **extra), None, profile)
+                out, more = gk_translate(mod, gk_body(user_hi, **extra), route=None, profile=profile,
+                                         label="%s + output_config high (%s)" % (label, profile))
                 problems += more
-                if got is not None and got != {"summary": "auto"}:
-                    problems.append("%s + output_config high (%s): reasoning %r, expected only the summary"
-                                    % (label, profile, got))
+                got = None if out is None else out.get("reasoning", GK_ABSENT)
+                if out is not None and got != GK_NO_EFFORT_REASONING[profile]:
+                    problems.append("%s + output_config high (%s): reasoning %r, expected %r"
+                                    % (label, profile, got, GK_NO_EFFORT_REASONING[profile]))
                 if profile == "codex":
                     shown.append("%s -> %r" % (label, got))
             for label, config in GK_OC_IGNORED:
@@ -12103,6 +12115,35 @@ def group_k(suite, fixture_root):
                 problems.append("adaptive without output_config: _rt_rs_effort %r, expected 'medium'" % (got,))
         return problems, ["ignored     : " + s for s in shown]
 
+    def k30():
+        # The codex backend gets NO reasoning object when no effort resolves (oh-my-pi's codex request
+        # transformer deletes it: a bare {"summary": "auto"} is not what the ChatGPT backend is sent);
+        # with an effort -- the route option, a thinking budget, output_config -- it is {effort, summary
+        # auto}, effort "none" included. The openai profiles are unchanged: the bare summary stays.
+        problems, shown = [], []
+        cases = (("no thinking", gk_body(user_hi), None, None),
+                 ("thinking disabled", gk_body(user_hi, thinking={"type": "disabled"}), None, None),
+                 ("budget 1024", gk_body(user_hi, thinking={"type": "enabled", "budget_tokens": 1024}), None, "low"),
+                 ("adaptive", gk_body(user_hi, thinking={"type": "adaptive"}), None, "medium"),
+                 ("option high", gk_body(user_hi), "high", "high"),
+                 ("option none", gk_body(user_hi), "none", "none"))
+        for profile in GK_PROFILES:
+            for label, body, option, effort in cases:
+                route = gk_route(mod) if option is None else gk_route(mod, reasoning_effort=option)
+                out, more = gk_translate(mod, body, route=route, profile=profile, label="%s (%s)" % (label, profile))
+                problems += more
+                if out is None:
+                    continue
+                want = GK_NO_EFFORT_REASONING[profile] if effort is None else {"effort": effort, "summary": "auto"}
+                got = out.get("reasoning", GK_ABSENT)
+                if got != want:
+                    problems.append("%s (%s): reasoning %r, expected %r" % (label, profile, got, want))
+                if out.get("include") != ["reasoning.encrypted_content"]:
+                    problems.append("%s (%s): include %r, expected it always sent" % (label, profile, out.get("include")))
+                if profile == "codex":
+                    shown.append("%-17s -> %r" % (label, got))
+        return problems, ["codex       : " + s for s in shown]
+
     def needs(fn, *names):
         """The case, failing once with the missing names before it runs (one red line, not one per call)."""
         def case():
@@ -12117,7 +12158,7 @@ def group_k(suite, fixture_root):
            needs(k12, tr), needs(k13, tr), needs(k14, tr, eff), needs(k15, tr, eff), needs(k16, tr, unsign),
            needs(k17, tr, unsign), needs(k18, tr, unsign), needs(k19, tr), needs(k20, tr), needs(k21, tr),
            needs(k22, tr), needs(k23, tr), needs(k24, tr), needs(k25, tr), needs(k26, tr), needs(k27, tr),
-           needs(k28, tr, eff), needs(k29, tr, eff))
+           needs(k28, tr, eff), needs(k29, tr, eff), needs(k30, tr, eff))
     try:
         for cid, fn in zip(GK_CASES, fns):
             try:
@@ -13046,9 +13087,16 @@ GM_CASES = (
     "terminal line: done call facts",        # M31
     "max_output_tokens route option",        # M32
     "parallel_tool_calls route option",      # M33
+    "non-2xx: fixed refusal class",          # M34
 )
 GM_IDS = ("M1", "M2", "M3", "M4", "M5", "M6", "M7", "M8", "M9", "M10", "M11", "M12", "M13", "M14", "M15",
-          "M16", "M17", "M18", "M19", "M20", "M21", "M22", "M23", "M24", "M25", "M26", "M27", "M28", "M29", "M30", "M31", "M32", "M33")
+          "M16", "M17", "M18", "M19", "M20", "M21", "M22", "M23", "M24", "M25", "M26", "M27", "M28", "M29", "M30", "M31", "M32", "M33",
+          "M34")
+# M34, P6, P7: an upstream non-2xx of a Responses kind is classified into a FIXED phrase, never echoed.
+# The entitlement text is the ChatGPT backend's (oh-my-pi error/flags.ts); the rest are written here.
+GM_ENTITLED_TEXT = "The 'gpt-tf-sol' model is not supported when using Codex with a ChatGPT account."
+GM_REFUSED = "upstream refused: "
+GM_NOT_ENTITLED = "model_not_entitled"
 
 GM_BACKEND = "tf-codex-m"
 GM_ROUTE = "claude-tf-m"                    # the requested model (an exact route); echoed, never the upstream's
@@ -14494,7 +14542,8 @@ def group_m(suite, fixture_root):
                 % (len(sent["instructions"]), len(sent["tools"]), dump(sent["tools"]), len(items),
                    ",".join("%s:%d" % (k, counts[k]) for k in sorted(counts)), counts.get("reasoning", 0),
                    len(enc), max(dump(i) for i in items), len(raw),
-                   sent["reasoning"].get("effort", "none"), 1 if sent["parallel_tool_calls"] else 0,
+                   # no reasoning key at all on codex without an effort (K30)
+                   sent.get("reasoning", {}).get("effort", "none"), 1 if sent["parallel_tool_calls"] else 0,
                    sent.get("max_output_tokens", "none")))
         if line != want:
             problems.append("line %r, expected %r" % (line[:300], want))
@@ -14828,12 +14877,16 @@ def group_m(suite, fixture_root):
             lines = [r for r in records if r.startswith("responses request")]
             return json.loads(raw.decode("utf-8")), (lines[0] if len(lines) == 1 else None)
 
+        # The codex profile NEVER sends it (the ChatGPT backend refuses a caller-supplied output cap;
+        # oh-my-pi's codex transformer deletes max_output_tokens): the option is still accepted at load,
+        # dropped from the codex body, and named once in a startup WARNING per route that sets it.
         for profile in GK_PROFILES:
             apikey = profile == "openai-apikey"
+            sent = None if profile == "codex" else 9000
             cases = (("absent", {}, 256 if apikey else None),
-                     ("set", {"max_output_tokens": 9000}, 9000),
+                     ("set", {"max_output_tokens": 9000}, sent),
                      ("set over cap", {"max_output_tokens": 9000, "max_tokens_cap": 100} if apikey
-                      else {"max_output_tokens": 9000}, 9000))
+                      else {"max_output_tokens": 9000}, sent))
             if apikey:
                 cases += (("cap only", {"max_tokens_cap": 100}, 100),)
             for label, options, want in cases:
@@ -14884,6 +14937,42 @@ def group_m(suite, fixture_root):
         for name, cls in sorted((getattr(mod, "KIND_CLASSES", None) or {}).items()):
             if name not in ("codex", "openai") and "max_output_tokens" in getattr(cls, "ROUTE_OPTIONS", {}):
                 problems.append("kind %s accepts max_output_tokens" % name)
+        # The startup warning: one WARNING per codex route (the default route included) that sets the
+        # option, naming the route and the option only; an openai route that sets it is silent.
+        warn = getattr(mod, "_rt_warn_dropped_options", None)
+        if warn is None:
+            problems.append("no _rt_warn_dropped_options: a codex route's max_output_tokens is dropped silently")
+        else:
+            cx = gk_backend(mod, "codex", name="tf-cx-m32")
+            oa = gk_backend(mod, "openai-apikey", name="tf-oa-m32")
+            routes = {"tf-m32-cx": mod.RouteSpec(name="tf-m32-cx", backend=cx.name, model="m",
+                                                 options={"max_output_tokens": 65536}),
+                      "tf-m32-cx-plain": mod.RouteSpec(name="tf-m32-cx-plain", backend=cx.name, model="m", options={}),
+                      "tf-m32-oa": mod.RouteSpec(name="tf-m32-oa", backend=oa.name, model="m",
+                                                 options={"max_output_tokens": 9000})}
+            default = mod.RouteSpec(name="(default)", backend=cx.name, model="m", options={"max_output_tokens": 7})
+            cfg = types.SimpleNamespace(backends={cx.name: cx, oa.name: oa}, routes=routes, default=default)
+            records = []
+
+            class WarnCap(logging.Handler):
+                def emit(self, record):
+                    records.append((record.levelno, record.getMessage()))
+            handler = WarnCap(logging.DEBUG)
+            mod.log.addHandler(handler)
+            try:
+                warn(cfg)
+            finally:
+                mod.log.removeHandler(handler)
+            lines = [m for lvl, m in records if lvl == logging.WARNING]
+            named = sorted(r for r in ("tf-m32-cx", "tf-m32-cx-plain", "tf-m32-oa", "(default)")
+                           if any(("'%s'" % r) in m for m in lines))
+            if len(lines) != 2 or named != ["(default)", "tf-m32-cx"]:
+                problems.append("startup warning: %d line(s) naming %s, expected 2 naming the codex route and "
+                                "the default: %r" % (len(lines), named, [m[:140] for m in lines]))
+            elif not all("max_output_tokens" in m and "65536" not in m for m in lines):
+                problems.append("startup warning: a line lacks the option name or echoes the value: %r" % lines)
+            else:
+                shown.append("warning      : " + lines[0][:140])
         return problems, shown
 
     def m33():
@@ -14971,6 +15060,72 @@ def group_m(suite, fixture_root):
                 problems.append("kind %s accepts parallel_tool_calls" % name)
         return problems, shown
 
+    def m34():
+        # An upstream non-2xx of a Responses kind gets a FIXED classification, never its text:
+        # _rt_rs_refusal_class(body, scrub) is "model_not_entitled" when the message (error.message or
+        # detail) matches the ChatGPT entitlement pattern, else the error's type, code and param that are
+        # each a short identifier token ([a-z][a-z0-9_.]{0,63}, whole), space-joined; "" otherwise. The
+        # client's message then starts "upstream refused: <class>"; on model_not_entitled it is ONLY that
+        # phrase (the upstream text is gone); with tokens the scrubbed message (KD-14, as before) follows.
+        problems, shown = [], []
+        hostile = "bad code\n'\"x"
+        table = (
+            ("entitlement, detail", {"detail": GM_ENTITLED_TEXT}, GM_NOT_ENTITLED),
+            ("entitlement, error.message", {"error": {"message": GM_ENTITLED_TEXT, "type": "invalid_request_error"}},
+             GM_NOT_ENTITLED),
+            ("entitlement, lower case", {"detail": GM_ENTITLED_TEXT.lower()}, GM_NOT_ENTITLED),
+            ("type code param", {"error": {"message": "tf m34 one", "type": "invalid_request_error",
+                                           "code": "unsupported_parameter", "param": "max_output_tokens"}},
+             "invalid_request_error unsupported_parameter max_output_tokens"),
+            ("hostile code, good param", {"error": {"message": "tf m34 two", "type": "Invalid Request",
+                                                    "code": hostile, "param": "reasoning.effort"}}, "reasoning.effort"),
+            ("all hostile", {"error": {"message": "tf m34 three", "type": "x" * 65, "code": hostile,
+                                       "param": "9lead"}}, ""),
+            ("non-string tokens", {"error": {"message": "tf m34 four", "type": 7, "code": None, "param": ["a"]}}, ""),
+            ("detail, no pattern", {"detail": "Unsupported parameter: temperature"}, ""),
+            ("not JSON", b"<html>tf m34</html>", ""),
+            ("over the body bound", {"detail": GM_ENTITLED_TEXT, "pad": "x" * (64 * 1024)}, ""))
+        classify = mod._rt_rs_refusal_class
+        for label, body, want in table:
+            data = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+            got = classify(data, lambda text: text)
+            if got != want:
+                problems.append("_rt_rs_refusal_class(%s) = %r, expected %r" % (label, got, want))
+            for profile in ("codex", "openai-apikey"):
+                kind = GK_KIND[profile]
+                adapter = (getattr(mod, "ADAPTERS", None) or {}).get(kind) or getattr(mod, GK_ADAPTER[kind])()
+                answer = adapter.json_response(gm_inbound(mod, profile, stream=False), 400, data)
+                if not (isinstance(answer, tuple) and len(answer) == 2 and isinstance(answer[1], dict)):
+                    problems.append("%s (%s): json_response returned %r" % (label, profile, type(answer).__name__))
+                    continue
+                status, obj = answer
+                msg = ((obj.get("error") or {}).get("message")) or ""
+                if status != 400:
+                    problems.append("%s (%s): status %r, expected 400" % (label, profile, status))
+                if want == GM_NOT_ENTITLED:
+                    if msg != GM_REFUSED + GM_NOT_ENTITLED:
+                        problems.append("%s (%s): message %r, expected exactly %r"
+                                        % (label, profile, msg[:160], GM_REFUSED + GM_NOT_ENTITLED))
+                    if "not supported" in msg.lower() or "gpt-tf-sol" in msg:
+                        problems.append("%s (%s): the upstream text reached the client" % (label, profile))
+                elif want:
+                    if not msg.startswith(GM_REFUSED + want):
+                        problems.append("%s (%s): message %r, expected it to start %r"
+                                        % (label, profile, msg[:160], GM_REFUSED + want))
+                elif msg.startswith(GM_REFUSED):
+                    problems.append("%s (%s): message %r carries a class, expected none" % (label, profile, msg[:160]))
+                for piece in ("bad code", "Invalid Request", "9lead", "x" * 65):
+                    if piece in msg:
+                        problems.append("%s (%s): a non-token value %r reached the client" % (label, profile, piece))
+            shown.append("%-26s -> %r" % (label, got))
+        # A token the scrubber changes (a secret spelled as a token) is dropped, never surfaced.
+        secret = "tf_m34_secret_token"
+        got = classify(json.dumps({"error": {"type": secret, "code": "ok_code"}}).encode("utf-8"),
+                       lambda text: text.replace(secret, "[redacted]"))
+        if got != "ok_code":
+            problems.append("a scrubbed token: class %r, expected 'ok_code' only" % got)
+        return problems, ["class       : " + s for s in shown]
+
     def needs(fn, *names):
         """The case, failing once with the missing names before it runs (one red line, not one per call)."""
         def case():
@@ -14987,7 +15142,8 @@ def group_m(suite, fixture_root):
            needs(m23, "ResponsesAdapter"), needs(m24, tr), needs(m25, tr, "_rt_upstream_detail"),
            needs(m26, tr), needs(m27, tr), needs(m28, "ResponsesAdapter"), needs(m29, "ResponsesAdapter"),
            needs(m30, tr), needs(m31, tr), needs(m32, "CodexAdapter", "OpenaiAdapter"),
-           needs(m33, "CodexAdapter", "OpenaiAdapter"))
+           needs(m33, "CodexAdapter", "OpenaiAdapter"),
+           needs(m34, "CodexAdapter", "OpenaiAdapter", "_rt_rs_refusal_class"))
     try:
         for cid, fn in zip(GM_CASES, fns):
             try:
@@ -18729,11 +18885,17 @@ GP_CASES = (
     "429: WARNING, no body text",        # P3
     "idle stall: WARNING stalled",       # P4
     "translator refusal: named",         # P5
+    "4xx entitlement: up_reason class",  # P6
+    "4xx tokens: up_reason, rest dropped",  # P7
 )
-GP_IDS = ("P1", "P2", "P3", "P4", "P5")
+GP_IDS = ("P1", "P2", "P3", "P4", "P5", "P6", "P7")
 GP_MS_BACKEND = "tfp-ms"                 # P5: a mistral backend whose peer sends a stream chunk that is not JSON
+GP_OA_BACKEND = "tfp-oa"                 # P6, P7: an openai api_key backend (a Responses kind) on the same peer
 GP_BACKEND = "tfp"
 GP_BODY_SECRET = "tf-p3-body-SENTINEL-" + secrets.token_hex(8)
+GP_P6_SECRET = "tf-p6-body-SENTINEL-" + secrets.token_hex(8)
+GP_P7_SECRET = "tf-p7-body-SENTINEL-" + secrets.token_hex(8)
+GP_P7_HOSTILE = "tf p7 code\n' x=\"y\""   # a code that is not a token: none of it may surface
 GP_LINE_RE = re.compile(r"^\S+ \S+ \S+ WARNING upstream failed: (?P<fields>.*)$")
 
 
@@ -18745,6 +18907,17 @@ def gp_scripts():
             "type": "rate_limit_error", "message": "tf rate limit: " + GP_BODY_SECRET}})],
         "tf-p4": [("respond_sse", AN_HEAD + AN_DELTA, (0, 0, 0, 0, 0, 0, 6))],   # a silence past idle_timeout
         "tf-p5": [("respond_sse", ["data: tf p5 not json", ""])],   # the translator refuses the chunk itself
+        # P6: the ChatGPT backend's entitlement refusal, as the codex backend writes it ({"detail": ...})
+        "tf-p6": [("respond_json", 400, {"detail": GM_ENTITLED_TEXT + " " + GP_P6_SECRET})],
+        # P7: identifier tokens surface; P7b: a hostile code and type surface nothing, the param does;
+        # P7c: nothing is a token -> no up_reason field and no class in the client message
+        "tf-p7": [("respond_json", 400, {"error": {"message": "tf p7 " + GP_P7_SECRET,
+                                                   "type": "invalid_request_error", "code": "unsupported_parameter",
+                                                   "param": "max_output_tokens"}})],
+        "tf-p7b": [("respond_json", 400, {"error": {"message": "tf p7b", "type": "Invalid Request",
+                                                    "code": GP_P7_HOSTILE, "param": "max_output_tokens"}})],
+        "tf-p7c": [("respond_json", 400, {"error": {"message": "tf p7c", "type": "Invalid Request",
+                                                    "code": GP_P7_HOSTILE}})],
     }
 
 
@@ -18769,6 +18942,10 @@ def gp_config(peer_url):
     for name in ("p1", "p2", "p3", "p4"):
         cfg["routes"]["claude-tf-" + name] = {"backend": GP_BACKEND, "model": "tf-" + name}
     cfg["routes"]["claude-tf-p5"] = {"backend": GP_MS_BACKEND, "model": "tf-p5"}
+    cfg["backends"][GP_OA_BACKEND] = {"kind": "openai", "base_url": peer_url, "idle_timeout": 2,
+                                      "allow_private": True, "allow_loopback": True, "api_key": TF_KEY_OPENAI}
+    for name in ("p6", "p7", "p7b", "p7c"):
+        cfg["routes"]["claude-tf-" + name] = {"backend": GP_OA_BACKEND, "model": "tf-" + name}
     return cfg
 
 
@@ -18891,7 +19068,66 @@ def group_p(suite, fixture_root):
                     problems.append("stderr carries the upstream chunk text")
                 return problems + gp_leaks(proc), detail
 
-            for cid, fn in zip(GP_CASES, (p1, p2, p3, p4, p5)):
+            def p_ask(route, stream=False):
+                """(problems, error message) of one request to *route* answered 400 by the router."""
+                status, _h, body = client.post(obj=gd_body(route, stream=stream))
+                RESPONSE_BODIES.append((route, body))
+                problems = answer_status("the client (%s)" % ("stream" if stream else "json"), status, body, 400)
+                _etype, msg, bad = gb_envelope(body)
+                return problems + ([bad] if bad else []), msg or ""
+
+            def p6():
+                # The ChatGPT entitlement refusal: up_reason='model_not_entitled' on the WARNING line, the
+                # client's message exactly the fixed phrase (non-stream and stream), the text in neither.
+                problems, msgs = [], []
+                for stream in (False, True):
+                    more, msg = p_ask("claude-tf-p6", stream)
+                    problems += more
+                    msgs.append(msg)
+                    if msg != GM_REFUSED + GM_NOT_ENTITLED:
+                        problems.append("client message %r, expected exactly %r"
+                                        % (gi_redact(msg)[:160], GM_REFUSED + GM_NOT_ENTITLED))
+                more, detail = gp_check(proc, "claude-tf-p6", {
+                    "status": "400", "up_status": "400", "kind": "'openai'", "reason": "'upstream_status'",
+                    "up_reason": "'%s'" % GM_NOT_ENTITLED})
+                text = proc.stderr_text()
+                for where, blob in (("stderr", text), ("the client message", " ".join(msgs))):
+                    if GP_P6_SECRET in blob or "not supported when using Codex" in blob:
+                        problems.append("%s carries the upstream text" % where)
+                return problems + more + gp_leaks(proc), detail
+
+            def p7():
+                # Identifier tokens of error.type / code / param surface on the line and in the client's
+                # message; a value that is not a token surfaces nothing of itself; none at all: no field.
+                problems, details = [], []
+                tokens = "invalid_request_error unsupported_parameter max_output_tokens"
+                for route, want in (("claude-tf-p7", tokens), ("claude-tf-p7b", "max_output_tokens"),
+                                    ("claude-tf-p7c", None)):
+                    more, msg = p_ask(route)
+                    problems += more
+                    if want is not None and not msg.startswith(GM_REFUSED + want):
+                        problems.append("%s: client message %r, expected it to start %r"
+                                        % (route, gi_redact(msg)[:160], GM_REFUSED + want))
+                    if want is None and msg.startswith(GM_REFUSED):
+                        problems.append("%s: client message %r carries a class" % (route, gi_redact(msg)[:160]))
+                    if "Invalid Request" in msg or "tf p7 code" in msg:
+                        problems.append("%s: a non-token value reached the client" % route)
+                    expect = {"status": "400", "up_status": "400", "reason": "'upstream_status'"}
+                    if want is not None:
+                        expect["up_reason"] = "'%s'" % want
+                    more, detail = gp_check(proc, route, expect)
+                    problems += more
+                    details += detail
+                    fields = gp_fields(proc.stderr_text(), route) or {}
+                    if want is None and "up_reason" in fields:
+                        problems.append("%s: an up_reason field %r with no token" % (route, fields["up_reason"]))
+                text = proc.stderr_text()
+                for piece in (GP_P7_SECRET, "tf p7 code", "Invalid Request", "tf p7b", "tf p7c"):
+                    if piece in text:
+                        problems.append("stderr carries upstream text %r" % piece[:20])
+                return problems + gp_leaks(proc), details
+
+            for cid, fn in zip(GP_CASES, (p1, p2, p3, p4, p5, p6, p7)):
                 try:
                     got[cid] = fn()
                 except Exception as exc:  # noqa: BLE001 -- a broken case fails, never aborts the group
@@ -25499,22 +25735,24 @@ GJ_REG_REFUSALS = (
 # module, so a drifted row is a finding rather than a new expectation.
 GJ_RS_FIELDS = ("name", "default_base_url", "path", "oauth_provider", "sampling",
                 "account_header", "identity", "beta", "require_event_stream",
-                "line_limit", "event_limit", "tool_shape", "output_parts")
+                "line_limit", "event_limit", "tool_shape", "output_parts", "output_cap", "bare_summary")
 GJ_RS_LINE = 8 * 1024 * 1024     # _RT_RS_SSE_LINE_LIMIT
 GJ_RS_EVENT = 16 * 1024 * 1024   # _RT_RS_SSE_EVENT_LIMIT
 # output_parts True on all three rows: a tool_result image is a function_call_output list (K27);
 # the list form is not measured live against any of the three backends.
+# output_cap and bare_summary False on codex only: the ChatGPT backend is sent no max_output_tokens
+# (M32) and no reasoning object without an effort (K30), as oh-my-pi's codex transformer does.
 GJ_RS_PROFILES = {
     "codex": ("codex", "https://chatgpt.com/backend-api", "/codex/responses", "codex",
               False, True, True, "responses=experimental", False,
-              GJ_RS_LINE, GJ_RS_EVENT, "function", True),
+              GJ_RS_LINE, GJ_RS_EVENT, "function", True, False, False),
     # tool_shape "namespace": user decision 2026-10-07 (SIWC preview limitations; K23/K24).
     "openai-oauth": ("openai-oauth", "https://api.openai.com", "/v1/responses", "openai",
                      False, False, False, "", False,
-                     GJ_RS_LINE, GJ_RS_EVENT, "namespace", True),
+                     GJ_RS_LINE, GJ_RS_EVENT, "namespace", True, True, True),
     "openai-apikey": ("openai-apikey", "https://api.openai.com", "/v1/responses", "",
                       True, False, False, "", True,
-                      GJ_RS_LINE, GJ_RS_EVENT, "function", True),
+                      GJ_RS_LINE, GJ_RS_EVENT, "function", True, True, True),
 }
 # J30 (Plan Step 5, L6): the kinds that predate the Responses unit keep the Adapter base hooks.
 GJ_BASE_HOOK_KINDS = ("passthrough", "llamacpp", "mistral")

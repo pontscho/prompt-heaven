@@ -575,7 +575,7 @@ limits, `vision`, `modality` and, on an image route, `sizes` and
 | codex, `openai` | `count_divisor` | as for mistral, over the translated Responses body |
 | codex, `openai` | `reasoning_effort` | one of `Scripts/llm-router.py:_RT_RS_EFFORTS` (`none` to `xhigh`); wins over the client's `output_config.effort` and over the effort its thinking budget maps to |
 | codex, `openai` | `verbosity` | `low`, `medium` or `high`; sent as `text.verbosity` |
-| codex, `openai` | `max_output_tokens` | integer 1-1048576; sent as `max_output_tokens` as is, on every profile, and wins over the client's `max_tokens` (and `max_tokens_cap`); unset, the body is unchanged (the codex and OAuth profiles send none); never learned or retried on a 400 |
+| codex, `openai` | `max_output_tokens` | integer 1-1048576; on the two openai profiles sent as `max_output_tokens` as is and wins over the client's `max_tokens` (and `max_tokens_cap`); on codex accepted at load but never sent (the ChatGPT backend refuses a caller-supplied output cap; the profile row's `output_cap` is False) and named once per route in a startup WARNING, never with its value `Scripts/llm-router.py:_rt_warn_dropped_options`; unset, the body is unchanged (the codex and OAuth profiles send none); never learned or retried on a 400 |
 | codex, `openai` | `parallel_tool_calls` | `omit`, `true` or `false`; an explicit value wins over the client's `tool_choice.disable_parallel_tool_use`, `omit` sends no `parallel_tool_calls` key; unset, the key is `true` unless that flag is `true`; the `responses request` debug line shows the effective state as `parallel=1`, `0` or `omit` |
 | codex, `openai` | `capture_dir` | an absolute path with no control character, checked at load `Scripts/llm-router.py:_rt_opt_abs_dir`; existence, symlink and mode are checked per request. Each upstream request's exact serialized body is written to `<capture_dir>/<route>.last.json` (the route name with every character outside `A-Za-z0-9._-` made `_`, cut to 64), mode 0600, through an `O_EXCL`/`O_NOFOLLOW` temp file renamed over the final name, so only the latest body per route is kept and a partial file is never visible `Scripts/llm-router.py:_rt_rs_capture`. A directory that is missing, a symlink or open to group or world skips the capture with one fixed-text WARNING, and a write failure is a fixed-text WARNING too: a capture never fails the request, and neither the path, the OS error nor the body is logged. Unset, nothing is written |
 | `openai` with an `api_key` | `temperature`, `top_p`, `max_tokens_cap` | as for mistral; refused at load on the two OAuth profiles, which take no sampling |
@@ -818,8 +818,10 @@ so a client retries instead of reading a fault of its own
 *Reasoning.* `reasoning.effort` is the shared effort (*The effort, shared by
 mistral, codex and openai* above), except that `max`, which the Responses API
 lacks, is sent as `xhigh` — clamped when the body is built, not in the shared
-function `Scripts/llm-router.py:_rt_rs_translate`; without an effort only the
-summary is sent. The reasoning summary is always asked for.
+function `Scripts/llm-router.py:_rt_rs_translate`; without an effort the two
+openai profiles send only the summary and codex sends no `reasoning` object at
+all (the profile row's `bare_summary` is False, as oh-my-pi's codex transformer
+omits it). With an effort the reasoning summary is always asked for.
 A reasoning item comes back as a thinking block whose text is the summary and
 whose signature carries the encrypted reasoning, `lrs1.<backend>.<content>`,
 or as a `redacted_thinking` block when there is no summary
@@ -1604,7 +1606,16 @@ code and scrubbed message go to the line's one deliberate tail instead,
 `upstream_code=` and `upstream_message=`, the message with every non-printable
 character made a space, cut to `Scripts/llm-router.py:_RT_UPSTREAM_MESSAGE_CAP`
 (200) characters and quoted, and only when no other reason was set
-`Scripts/llm-router.py:_rt_upstream_detail`. Every value goes through
+`Scripts/llm-router.py:_rt_upstream_detail`. A codex or openai non-2xx answer
+adds `up_reason=` after `up_ms` when its body yields a FIXED class
+`Scripts/llm-router.py:_rt_rs_refusal_class`: `model_not_entitled` when the
+message matches the ChatGPT backend's "model is not supported when using Codex
+with a ChatGPT account" refusal, else `error.type`, `error.code` and
+`error.param` that are each whole `[a-z][a-z0-9_.]{0,63}` tokens the scrubber
+leaves unchanged, space-joined; anything else is dropped and a body over 64 KiB
+is not read. The client's message then opens with `upstream refused: <class>`:
+on `model_not_entitled` it is only that phrase, the upstream text dropped; with
+tokens the scrubbed message follows after `: ` as before. Every value goes through
 `_log_value`, so none can forge a line.
 It is written where the outcome is known — the POST handler, the JSON answer, the
 stream relay — not by the sans-IO translators. Nothing the token endpoint says
