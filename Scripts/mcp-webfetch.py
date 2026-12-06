@@ -8246,10 +8246,13 @@ ACCEPTED_SESSION_PARAMS = {
 }
 
 # max_chars is the name two siblings alias away (mcp-tshark.py, mcp-wiki.py);
-# accepting it keeps a caller who guesses the old name from getting an error.
+# accepting it keeps a caller who guesses the old name from getting an error;
+# max_length is the reference fetch MCP server's (@modelcontextprotocol/server-fetch)
+# name for the same limit, so models guess it too.
 PARAM_ALIASES = {
 	"max_chars": "max_answer_chars",
 	"max_output_chars": "max_answer_chars",
+	"max_length": "max_answer_chars",
 	"skip": "offset",
 	"ttl": "cache_ttl",
 	"impersonate": "profile",
@@ -9392,7 +9395,7 @@ WEBFETCH_CALL_TOOL = {
 		"name to value), session (id from session_open; alias session_id), output "
 		"(default markdown), timeout (s, default 30, clamped to 1-300), "
 		"max_answer_chars (default 24000; "
-		"alias max_chars), offset (line offset for paging), cache_ttl (s, default 900), "
+		"aliases max_chars, max_length), offset (line offset for paging), cache_ttl (s, default 900), "
 		"profile (alias impersonate — only `chrome`; omit for the verified default), "
 		"headers (dict of extra request headers: user-agent, accept-encoding, "
 		"priority, sec-ch-ua*, sec-fetch-* and pseudo-headers are fixed by the "

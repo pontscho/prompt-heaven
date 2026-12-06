@@ -678,7 +678,9 @@ SUITES = [
     # and zstd session rows when libbrotlidec / libzstd is absent, and the
     # group O uv stdio row when uv is absent or cannot prepare its env.  The
     # AES-256-GCM floor row is INFO in [floor/10, floor): only a tenfold
-    # shortfall FAILs, because a wall-clock rate flaps under load.
+    # shortfall FAILs, because a wall-clock rate flaps under load.  The webfetch
+    # max_length alias row (the reference fetch server's name for
+    # max_answer_chars) took it 904 -> 905, run RED first.
     ("mcp_chrome", run_mcp_chrome,
      "the stdlib Chrome client's crypto and TLS 1.3 layers (Gates G3, G4, G5): "
      "X25519 (RFC 7748), P-256 and P-384 ECDH (RFC 5903), AES-GCM (Wycheproof), "
@@ -730,7 +732,7 @@ SUITES = [
      "and visible Set-Cookie, the host set, the 307 body rule, concurrency, "
      "no secret in logs or errors), one uv stdio row); "
      "every refusal and the hmac.compare_digest tag gate, the generator block "
-     "contract, and the AES-256-GCM decrypt floor", 904),
+     "contract, and the AES-256-GCM decrypt floor", 905),
     # TYPED, not None, although it is one-plus-one cases per server: here a
     # server appearing WITHOUT a declared row is the defect, so a count that
     # moves when the roster moves is the alarm working rather than noise.  That

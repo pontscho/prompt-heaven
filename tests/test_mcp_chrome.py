@@ -8396,6 +8396,25 @@ def wf_optin_rows(suite, wf, root, vp, dp):
                 + problem_if([n.get("transport") for n in news] != ["chrome"] or [q["sid"] is not None for q in dseen] != [True], "transports %r, requests %r" % ([n.get("transport") for n in news], [(q["sid"], q["path"]) for q in dseen]))), ["webfetch_call fetch with impersonate='chrome' (the alias): transport chrome, the h2 peer answered, %r" % WF_CHROME]
     run_row(suite, GO, "webfetch-optin-impersonate-alias-behaves-as-profile-chrome", alias, src + "; PARAM_ALIASES")
 
+    def max_length_alias():
+        original = wf._ch_session_new
+
+        def session_new(*args, **kw):
+            kw["ssl_context_factory"] = trusted_context
+            return original(*args, **kw)
+        with Swapped((wf, "_ch_session_new", session_new)):
+            got = wf.handle_webfetch_call({"function": "fetch", "params": {"url": vurl + "/o", "max_length": 4000, "allow_private": True, "cache_ttl": 0}}, root, root)
+        resolved = wf._resolve_aliases({"max_length": 4000})
+        try:
+            wf._resolve_aliases({"max_length": 1, "max_answer_chars": 2})
+            clash = None
+        except ValueError as exc:
+            clash = str(exc)
+        return (wf_report(got, vurl + "/o", 200, WF_VERIFIED)
+                + problem_if(resolved != {"max_answer_chars": 4000}, "max_length resolves to %r" % resolved)
+                + problem_if(clash is None or "Ambiguous" not in clash, "max_length + max_answer_chars: %r" % clash)), ["webfetch_call fetch with max_length (the reference fetch server's name) is accepted and resolves to max_answer_chars; sent beside max_answer_chars it is the ADR 0015 ambiguity error"]
+    run_row(suite, GO, "webfetch-max-length-alias-resolves-to-max-answer-chars", max_length_alias, src + "; PARAM_ALIASES; ADR 0015")
+
     def verifies():
         news = []
         mark = vp.mark()
