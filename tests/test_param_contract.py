@@ -293,6 +293,13 @@ BULLET = re.compile(r"^\s*[*\-]\s+`(%s)`" % PARAM_IDENT)
 # ("Present → `buildWithParameters`").
 ARROW = re.compile(r"`?(%s(?:/%s)*)`?\s*→\s*`?(%s)`?" % (IDENT, IDENT, IDENT))
 FENCE = "```"
+# A prose parameter list headed by a function name: "fetch parameters: url
+# (required), method (GET/HEAD/POST, default GET), ..., overwrite (...)." --
+# webfetch's tool description. Anchored on a function the host serves followed
+# by the literal "parameters:", so ordinary prose with a parenthesis is never
+# read as one.
+PROSE_LIST = re.compile(r"\b([A-Za-z0-9_\-]+) parameters:[ \t]*")
+PROSE_ITEM = re.compile(r"(%s)\s*(?:\(|$)" % PARAM_IDENT)
 
 
 def object_keys(text, start):
@@ -322,11 +329,41 @@ def object_keys(text, start):
     return keys
 
 
+def prose_list_names(text, start):
+    """Parameter names of the prose list starting at text[start]: items split
+    on a top-level comma, the list ending at a top-level period or a blank
+    line. An item is read only when it opens with a parameter name followed by
+    its parenthesised explanation (or nothing); the first item that does not
+    ends the list, so trailing prose is never read."""
+    names, depth, item, i, n = [], 0, [], start, len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        end = depth == 0 and (ch == "." or text.startswith("\n\n", i))
+        if (depth == 0 and ch == ",") or end or i == n - 1:
+            if i == n - 1 and not end:
+                item.append(ch)
+            m = PROSE_ITEM.match("".join(item).strip())
+            if m is None:
+                break
+            names.append(m.group(1))
+            if end:
+                break
+            item = []
+        else:
+            item.append(ch)
+        i += 1
+    return names
+
+
 def doc_pairs(text, known):
     """(function or None, param) pairs the text documents.
 
     `known` maps every spelling of a function the host serves to its table
-    row. Five shapes, each one this fleet's docs actually use:
+    row. Six shapes, each one this fleet's docs actually use:
       * a call form anywhere -- `function="x", params={...}` or the JSON
         `{"function":"x","params":{...}}` -- read to its params object's
         top-level keys;
@@ -334,9 +371,16 @@ def doc_pairs(text, known):
         params object itself (lldb, context7), a parameter table's first
         column (forge, luals), and a backticked bullet (jenkins);
       * an alias arrow `a/b→c`, a GLOBAL statement that `c` is a parameter,
-        returned with function None.
+        returned with function None;
+      * a prose list `fetch parameters: url (required), method (...), ...`
+        (webfetch) -- see prose_list_names.
     """
     pairs = set()
+    for m in PROSE_LIST.finditer(text):
+        fn = known.get(m.group(1))
+        if fn is not None:
+            for name in prose_list_names(text, m.end()):
+                pairs.add((fn, name))
     for m in CALL_FN.finditer(text):
         fn = known.get(m.group(1))
         window = text[m.end():m.end() + 600]
@@ -618,7 +662,14 @@ def rule_no_dead(table, reads, every, dispatch_for):
     return problems
 
 
-def rule_docs(table, pairs, aliases):
+def rule_docs(table, pairs, aliases, host="the host"):
+    # An empty extraction is the silent zero (ADR 0017): every documented name
+    # passes because none was read, so a doc in a shape the reader does not
+    # know would leave R3 green while it checks nothing. That is a failure.
+    if not pairs:
+        return ["%s: the doc reader extracted no parameter from its docs, so R3 "
+                "checks nothing -- put the docs in a shape doc_pairs reads, or "
+                "teach it theirs" % host]
     problems = []
     union = set().union(*table.values()) if table else set()
     for fn, key in sorted(pairs, key=lambda p: (p[0] or "", p[1])):
@@ -762,7 +813,7 @@ def check_host(suite, row):
                          % (fn, key))
         sources.append("documented, not read: %s/%s -- %s" % (fn, key, why))
     pairs -= set(not_read)
-    rec("docs", stale + rule_docs(table, pairs, aliases), sources)
+    rec("docs", stale + rule_docs(table, pairs, aliases, host=row["file"]), sources)
 
     rec("aliases", rule_aliases(table, aliases),
         ["%d alias(es)" % len(aliases)])
@@ -832,6 +883,8 @@ def group_controls(suite):
             good, reads, {"max_answer_chars"}, {}), "every-function"),
         ("R3 a documented param refused", rule_docs(
             good, {("search", "context_chars")}, {}), "documents 'context_chars'"),
+        ("R3 docs the reader extracts nothing from", rule_docs(
+            good, set(), {}, host="mcp-x.py"), "mcp-x.py: the doc reader extracted no parameter"),
         ("R4 an alias into nothing", rule_aliases(good, {"n": "nothing"}), "no function accepts"),
         ("R0 a spelling with no row", rule_coverage(good, {"search": "search", "x": None}),
          "resolves to no"),
@@ -855,16 +908,19 @@ def group_controls(suite):
         "## Other\n| `notaparam` | x |\n"
         "Call: search_call(function=\"search\", params={\"target_id\": \"t\", \"env\": {\"K\": 1}})\n"
         "Aliases: q/qq→query\n"
+        "search parameters: depth (int, default 2; alias d), mode (a, b). Not "
+        "a list (here), other parameters: notaparam (x).\n"
     )
     got = doc_pairs(doc, {"search": "search"})
     want_pairs = {("search", "query"), ("search", "offset"), ("search", "limit"),
                   ("search", "nested"), ("search", "target_id"), ("search", "env"),
-                  (None, "query")}
+                  (None, "query"), ("search", "depth"), ("search", "mode")}
     suite.record("C", "doc-reader-shapes",
                  [] if got == want_pairs else
                  ["read %s, wanted %s" % (sorted(got, key=str), sorted(want_pairs, key=str))],
-                 detail=["table, bullet, params block, call form, alias arrow; a nested",
-                         "key and a table outside any function section are NOT read"])
+                 detail=["table, bullet, params block, call form, alias arrow, prose list;",
+                         "a nested key, a table outside any function section, text after",
+                         "a list's period and a list headed by no function are NOT read"])
 
 
 # ---------------------------------------------------------------------------
