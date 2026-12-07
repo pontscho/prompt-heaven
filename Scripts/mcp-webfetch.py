@@ -8224,8 +8224,20 @@ _NOTABLE_HEADERS = (
 # mojibake (measured: a 908-byte favicon becomes 875 chars, 336 of them U+FFFD;
 # a 17.8 KB avif yields 7334 replacement chars) and that mojibake would land in
 # the model's context and in the cache file.
-_TEXTUAL_TYPES = ("text/", "application/xhtml", "application/xml", "+xml",
-                  "application/json", "application/javascript")
+#
+# Matched on the MEDIA TYPE only (parameters from the first ';' stripped, then
+# whitespace, then lowercased), so a '+json' or a 'text/' inside a parameter
+# never makes a binary type textual. Prefixes keep every type the old substring
+# match accepted (application/xhtml+xml, application/xml-dtd, ...).
+_TEXTUAL_PREFIXES = ("text/", "application/xhtml", "application/xml",
+                     "application/json", "application/javascript")
+_TEXTUAL_BARE_TYPES = frozenset({
+	"application/toml", "application/yaml", "application/x-yaml",
+	"application/ndjson", "application/x-ndjson",
+})
+# RFC 6838 structured-syntax suffixes, matched at the end of the subtype:
+# application/ld+json, application/sail+toml, image/svg+xml.
+_TEXTUAL_SUFFIXES = ("+xml", "+json", "+toml", "+yaml")
 
 # Ceiling on the raw document before conversion. bs4+lxml+markdownify over a
 # multi-megabyte DOM is slow enough to look like a hang.
@@ -8321,12 +8333,15 @@ def _clean_headers(raw: Any) -> Dict[str, str]:
 
 
 def _is_textual(content_type: str) -> bool:
-	ct = content_type.lower()
-	if not ct:
+	if not content_type:
 		# No content-type at all: HTML is the overwhelmingly likely case for a
 		# URL a human or model picked, so converting is the useful default.
 		return True
-	return any(marker in ct for marker in _TEXTUAL_TYPES)
+	mtype = content_type.split(";", 1)[0].strip().lower()
+	if mtype.startswith(_TEXTUAL_PREFIXES) or mtype in _TEXTUAL_BARE_TYPES:
+		return True
+	subtype = mtype.partition("/")[2]
+	return subtype.endswith(_TEXTUAL_SUFFIXES)
 
 
 # One status-line label per transport. The key is the response's transport (the

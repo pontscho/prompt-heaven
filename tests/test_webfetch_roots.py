@@ -32,6 +32,9 @@ Groups:
   L  eviction is LRU: a hit refreshes the entry's mtime, never its content
   S  save_to refuses .git/, .claude/hooks/, .claude/settings*.json and the
      root .mcp.json (case-folded, symlinks resolved), before any fetch
+  T  the content-type gate: the media type alone decides (parameters
+     stripped), +json/+toml/+yaml/+xml and the bare TOML/YAML/NDJSON types
+     are text
   E  hygiene
 """
 
@@ -712,6 +715,65 @@ def group_s(suite, wf, ws):
 
 
 # ---------------------------------------------------------------------------
+# Group T -- the content-type gate decides on the media type alone
+# ---------------------------------------------------------------------------
+
+# (case id, Content-Type header, textual?).  Driven through
+# _refuse_non_textual, the session's on_headers callback, so the row measures
+# the decision that is taken before any body byte is read.  The structured-
+# syntax suffixes +json/+toml/+yaml and the bare TOML/YAML/NDJSON types are
+# text (application/sail+toml was refused: https://claude.com/.well-known/sail);
+# a suffix or a text/ inside a PARAMETER is not.
+T_CASES = (
+    ("sail-toml-suffix", "application/sail+toml", True),
+    ("ld-json-suffix", "application/ld+json", True),
+    ("problem-json-suffix", "application/problem+json", True),
+    ("yaml-bare", "application/yaml", True),
+    ("x-ndjson-bare", "application/x-ndjson", True),
+    ("toml-bare", "application/toml", True),
+    ("x-yaml-bare", "application/x-yaml", True),
+    ("ndjson-bare", "application/ndjson", True),
+    ("vendor-yaml-suffix-with-param", "application/vnd.x+yaml; charset=utf-8",
+     True),
+    ("text-html-charset", "text/html; charset=utf-8", True),
+    ("empty", "", True),
+    ("xhtml-xml-kept", "application/xhtml+xml", True),
+    ("xml-prefix-kept", "application/xml-dtd", True),
+    ("json-uppercase-kept", "Application/JSON; charset=UTF-8", True),
+    ("javascript-kept", "application/javascript", True),
+    ("svg-xml-suffix-kept", "image/svg+xml", True),
+    ("image-png", "image/png", False),
+    ("octet-stream", "application/octet-stream", False),
+    ("pdf", "application/pdf", False),
+    ("json-suffix-in-param-refused", "application/octet-stream; x=a+json",
+     False),
+    ("xml-suffix-in-param-refused", "application/octet-stream; x=a+xml",
+     False),
+    ("text-slash-in-param-refused", "application/zip; name=text/plain",
+     False),
+)
+
+
+def group_t(suite, wf):
+    for cid, ctype, textual in T_CASES:
+        kind, got = call(lambda: wf._refuse_non_textual(
+            200, {"content-type": ctype}, URL))
+        refused = kind != "ok"
+        problems = []
+        if refused and "_NonTextualBody" not in got:
+            problems.append("raised something other than the refusal: %s"
+                            % got[:200])
+        elif textual and refused:
+            problems.append("%r was REFUSED as non-textual" % ctype)
+        elif not textual and not refused:
+            problems.append("%r was ACCEPTED as textual" % ctype)
+        suite.record("T", cid, problems,
+                     detail=["Content-Type: %r -> want %s" %
+                             (ctype, "textual" if textual else "refused"),
+                             "got: %s" % (got if refused else "accepted")[:160]])
+
+
+# ---------------------------------------------------------------------------
 # Group E -- hygiene
 # ---------------------------------------------------------------------------
 
@@ -783,6 +845,7 @@ def run(opts=None):
             group_x(suite, wf, ws)
             group_l(suite, wf, ws)
             group_s(suite, wf, ws)
+            group_t(suite, wf)
 
     group_e(suite, wf, originals, real_default, existed, before, pyc_before)
     suite.print_summary()

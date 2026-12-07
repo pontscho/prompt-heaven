@@ -891,6 +891,12 @@ SUITES = [
      "grep.app schema check, pacing before the warm-up, the call deadline, "
      "a busy endpoint keeping results, _log_value at the log sites and the "
      "run() catch-all answering -32603 live", 83),
+    # TYPED: a fixed case table (A 3, B 3, C 4, D 4, X 3, L 3, S 13, T 22,
+    # E 5 = 60). Group T (the content-type gate deciding on the media type
+    # alone: +json/+toml/+yaml suffixes and bare TOML/YAML/NDJSON as text, a
+    # suffix or text/ inside a parameter not) took it 38 -> 60, run RED first
+    # (11 of 22 failed: application/sail+toml and its kin refused, two
+    # parameter-borne markers accepted).
     ("webfetch_roots", run_webfetch_roots,
      "mcp-webfetch's two roots (R-0054): --cache-root names the cache "
      "directory itself, default $XDG_CACHE_HOME/web-fetch (absolute only) "
@@ -903,7 +909,9 @@ SUITES = [
      "refreshes the entry's mtime and leaves its content and fetched_at "
      "alone; save_to refusing .git/, .claude/hooks/, .claude/settings*.json "
      "and the root .mcp.json case-folded and through a symlink, before any "
-     "fetch (R-0062)", 38),
+     "fetch (R-0062); the content-type gate deciding on the media type "
+     "alone, parameters stripped -- +json/+toml/+yaml/+xml suffixes and the "
+     "bare TOML/YAML/NDJSON types text, a marker inside a parameter not", 60),
     # TYPED: the suite is a fixed case table (groups A-I, K, L = 57 in
     # Phase 1, plus group J's 33 HTTP cases = 90; the round-1 review added
     # A13, G6 and J34-J38 = 97; the round-2 review added J39 and J40 = 99;
