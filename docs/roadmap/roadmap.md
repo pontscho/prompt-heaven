@@ -17,6 +17,8 @@ WIP now: 0 of 3. Archive: 82 closed items (73 done, 9 dropped).
 | next  | R-0097 | idea  | Live-verify sbx restricted mode and mcp-sandbox on the Linux host                                   | yes   |
 | next  | R-0110 | idea  | Run the mcp-sandbox live rows on Linux and earn LIVE_VERIFIED linux true                            | yes   |
 | next  | R-0113 | idea  | Fleet-wide MCP stdin hardening in the run() loop                                                    | yes   |
+| next  | R-0118 | idea  | webfetch: save a non-textual body to a file with save_to                                            | yes   |
+| next  | R-0119 | idea  | webfetch: sanitize and frame fetched third-party text                                               | yes   |
 | later | R-0052 | idea  | Measure the DDG challenge page's structural marker and replace the fallback block predicate         | yes   |
 | later | R-0047 | idea  | implement certificate verification in _ChTls so fingerprint and authenticity stop being a trade-off | yes   |
 | later | R-0099 | idea  | Give the text sanitizer a canonical source and retire the mcp-skill hand copy                       | yes   |
@@ -113,6 +115,35 @@ The run() loop of the other MCP servers, and the skeleton they are copied from (
 ### Log
 
 - 2026-11-02 new->next: proposed by the mcp-gd security review
+
+## R-0118 · webfetch: save a non-textual body to a file with save_to
+
+state: idea
+horizon: next
+origin: user:2026-12-07:webfetch-binary-save-to
+blocked_by: []
+tags: [scripts, webfetch]
+
+The non-textual refusal exists so that mojibake never reaches the model context; that reason does not hold for a file write. Let save_to accept a PDF, image or archive body under a size cap, write the raw bytes with the existing save_to rules (inside the project root, protected classes, no overwrite without overwrite=true), and answer with only size, content-type and sha256. The built-in Read already reads PDFs and images and p:documents processes PDFs, so this closes the loop that today needs a manual curl (the heavybag sail download on 2026-12-07 was one such case). Open points: the cap value, whether the textual refusal still applies when save_to is absent, and whether the cache stores binary bodies at all.
+
+### Log
+
+- 2026-12-07 new->next: proposed in session, Zoltan approved
+
+## R-0119 · webfetch: sanitize and frame fetched third-party text
+
+state: idea
+horizon: next
+origin: user:2026-12-07:webfetch-untrusted-text-sanitizer
+blocked_by: []
+severity: medium
+tags: [generated-regions, scripts, security, webfetch]
+
+mcp-webfetch is the fleet's largest source of third-party text in model context, yet it neither strips Unicode smuggling characters (bidi overrides and isolates, zero-width, tag characters) nor frames the reply as untrusted data. mcp-gd answers inside an untrusted reply envelope, the mounted wiki inside a per-reply nonce frame, and mcp-skill carries a declared hand copy of the websearch sanitizer. Lift that sanitizer into a canonical source (ADR 0014 decides whether it is its own domain) and generate it into webfetch, search and skill rather than adding another hand copy; then decide the framing for webfetch replies, raw output and save_to included.
+
+### Log
+
+- 2026-12-07 new->next: proposed in session, Zoltan approved
 
 # later
 
