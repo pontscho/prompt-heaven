@@ -35,6 +35,10 @@ Groups:
   T  the content-type gate: the media type alone decides (parameters
      stripped), +json/+toml/+yaml/+xml and the bare TOML/YAML/NDJSON types
      are text
+  V  a text body that is not HTML (JSON, TOML, YAML, NDJSON, plain, CSV,
+     XML, SVG) is returned byte-identical by every output, report and raw,
+     fresh, cached and revalidated, saved and paged; HTML, XHTML and a
+     missing content-type are still converted
   E  hygiene
 """
 
@@ -42,6 +46,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import types
@@ -774,6 +779,237 @@ def group_t(suite, wf):
 
 
 # ---------------------------------------------------------------------------
+# Group V -- a text body that is not HTML is returned verbatim
+# ---------------------------------------------------------------------------
+
+# (case id, Content-Type, body).  Each body carries what the HTML pipeline
+# rewrites: a tag pair, a lone '<' (lxml and _TAG_RE both eat from it), an
+# entity (html.unescape), '_' and '*' (markdown escaping), a leading blank line
+# and indentation (.strip()) and four newlines in a row (the \n{3,} collapse).
+# Under the stub bs4 / markdownify the markdown branch shows as the
+# STUB-MARKDOWN line and the text branch as stripped tags, so a row measures
+# WHICH branch ran; byte-identity is the whole assertion.
+V_CASES = (
+    ("json", "application/json; charset=utf-8",
+     '\n{\n  "a": "x<b>y</b>",\n\n\n\n  "lt": "a<b",\n  "amp": "&amp;",\n'
+     '  "k": "x_y_z *star*"\n}\n'),
+    ("sail-toml", "application/sail+toml",
+     '\n# sail\n[agent]\n  name = "x_y_z *star*"\n\n\n\n  html = "x<b>y</b>"\n'
+     '  lt = "a<b"\n  amp = "&amp;"\n'),
+    ("toml", "application/toml",
+     '\n[t]\n  html = "x<b>y</b>"\n\n\n\n  k = "a<b &amp; x_y_z *star*"\n'),
+    ("yaml", "application/yaml",
+     '\n# doc\nroot:\n  html: "x<b>y</b>"\n\n\n\n  lt: a<b\n  amp: "&amp;"\n'
+     '  k: x_y_z *star*\n'),
+    ("text-plain", "text/plain",
+     "\n  indented <b>y</b> a<b\n\n\n\n&amp; x_y_z *star*\n"),
+    ("text-csv", "text/csv",
+     '\nid,html,note\n1,"x<b>y</b>",a<b\n\n\n\n2,&amp;,x_y_z *star*\n'),
+    ("x-ndjson", "application/x-ndjson",
+     '{"a":"x<b>y</b>"}\n  {"lt":"a<b","amp":"&amp;","k":"x_y_z *star*"}\n'),
+    ("xml", "application/xml",
+     '\n<?xml version="1.0"?>\n<doc>\n  <b>y</b> a&lt;b\n\n\n\n'
+     '  <amp>&amp;</amp> x_y_z *star*\n</doc>\n'),
+    ("svg-xml", "image/svg+xml",
+     '<svg xmlns="http://www.w3.org/2000/svg">\n  <text>x_y_z *star* &amp; '
+     'a&lt;b</text>\n\n\n\n</svg>\n'),
+)
+# None = the default output, which is markdown.
+V_OUTPUTS = (None, "markdown", "markdown_full", "text", "text_full")
+# Still converted: the two HTML types, and no content-type at all (today's
+# HTML default).  None = no Content-Type header in the response.
+V_HTML = (
+    ("text-html", "text/html; charset=utf-8"),
+    ("xhtml", "application/xhtml+xml"),
+    ("empty-content-type", ""),
+    ("absent-content-type", None),
+)
+V_HTML_BODY = "<html><body><p>x_y <b>z</b> &amp;</p></body></html>"
+V_MARK = "STUB-MARKDOWN"
+V_PAGE_NOTE = re.compile(r"\n\n\[showing rows \d+-\d+ of \d+; "
+                         r"(?:offset=(\d+) for more|no rows left)\]\n\Z")
+
+
+def served(mod, ctype, body, calls=None, status=200, extra=None):
+    """Swaps that answer every fetch with `ctype` / `body` (None: no header)."""
+    seen = calls if calls is not None else []
+
+    def fetch_once(profile, method, url, headers, timeout, max_bytes,
+                   allow_private=False):
+        seen.append((url, dict(headers)))
+        hdrs = {} if ctype is None else {"Content-Type": ctype}
+        hdrs.update(extra or {})
+        return {"status": status, "final_url": url, "headers": hdrs,
+                "body": body, "size": len(body.encode("utf-8")),
+                "profile": "verified", "transport": "verified",
+                "cert_verified": True}
+    return swapped(mod, _fetch_once=fetch_once,
+                   _check_host_allowed=lambda _url, _ap: None)
+
+
+def body_section(text, output):
+    """What follows the report's `## Body (<output>)` heading, or None."""
+    marker = "## Body (%s)\n\n" % output
+    return text.split(marker, 1)[1] if marker in text else None
+
+
+def v_fetch(wf, proj, cache, url, ctype, body, params, calls=None, **kw):
+    """handle_fetch(params + url) answered by `served`; the reply text."""
+    with served(wf, ctype, body, calls, **kw):
+        kind, got = call(lambda: wf.handle_fetch(dict(params, url=url), proj,
+                                                 cache_root=cache))
+    return got if kind != "ok" else text_of(got)
+
+
+def page_parts(text):
+    """(window, next offset or None) of a raw paged reply."""
+    m = V_PAGE_NOTE.search(text)
+    if not m:
+        return (text[:-1] if text.endswith("\n") else text), None
+    return text[:m.start()], (int(m.group(1)) if m.group(1) else None)
+
+
+def group_v(suite, wf, ws):
+    proj, cache = roots(ws, "v")
+    for n, (cid, ctype, body) in enumerate(V_CASES):
+        url = "https://example.test/v/%d" % n
+        altered, seen = [], []
+        for out in V_OUTPUTS:
+            params = {"cache_ttl": 0}
+            if out is not None:
+                params["output"] = out
+            text = v_fetch(wf, proj, cache, url, ctype, body, params)
+            got = body_section(text, out or "markdown")
+            seen.append("%s -> %r" % (out or "default", (got or text)[:60]))
+            if got != body + "\n":
+                altered.append(("report %s" % (out or "default"),
+                                got if got is not None else text))
+            raw = v_fetch(wf, proj, cache, url, ctype, body,
+                          dict(params, raw=True, output=out or "markdown"))
+            if raw != body + "\n":
+                altered.append(("raw %s" % (out or "markdown"), raw))
+        problems = []
+        if altered:
+            problems.append("%d of %d replies altered the body (%s); first: %r"
+                            % (len(altered), 2 * len(V_OUTPUTS),
+                               ", ".join(a for a, _ in altered),
+                               altered[0][1][:80]))
+        suite.record("V", "verbatim-%s" % cid, problems,
+                     detail=["Content-Type: %r, body %d chars"
+                             % (ctype, len(body)),
+                             "every output, report and raw, must be the body "
+                             "byte-identical"] + seen)
+
+    # save_to writes the WHOLE rendered document: here, the body itself.
+    rel = os.path.join("out", "v.json")
+    _cid, ctype, body = V_CASES[0]
+    text = v_fetch(wf, proj, cache, "https://example.test/v/save", ctype,
+                   body, {"cache_ttl": 0, "save_to": rel})
+    full = os.path.join(proj, rel)
+    problems = []
+    if not os.path.isfile(full):
+        problems.append("%s was not written: %s" % (full, text[:200]))
+    else:
+        with open(full, encoding="utf-8", newline="") as fh:
+            saved = fh.read()
+        if saved != body:
+            problems.append("the saved file is not the body: %r" % saved[:120])
+    suite.record("V", "save-to-writes-the-body-verbatim", problems,
+                 detail=["application/json, default output, save_to=%s"
+                         % rel])
+
+    # Line paging walks the verbatim body: the windows put back together are
+    # the body, line for line.
+    body = "".join("row_%02d <b>%d</b> a<b &amp; *s*\n" % (i, i)
+                   for i in range(60))
+    url = "https://example.test/v/paged"
+    pieces, offset, pages, problems = [], 0, 0, []
+    while pages < 30:
+        pages += 1
+        params = {"cache_ttl": 0, "raw": True, "output": "text",
+                  "max_answer_chars": 400, "offset": offset}
+        window, nxt = page_parts(v_fetch(wf, proj, cache, url, "text/plain",
+                                         body, params))
+        pieces.append(window)
+        if nxt is None:
+            break
+        offset = nxt
+    if pages < 2:
+        problems.append("the body fit one page; the row measures nothing")
+    if "\n".join(pieces) != body:
+        problems.append("the pages put together are not the body: %r"
+                        % "\n".join(pieces)[:160])
+    suite.record("V", "paging-walks-the-verbatim-body", problems,
+                 detail=["text/plain, 60 lines, raw output=text, "
+                         "max_answer_chars=400: %d page(s)" % pages])
+
+    # A cached entry is rendered by the same function from the STORED headers:
+    # a hit answers exactly what the fresh fetch did.
+    _cid, ctype, body = V_CASES[3]
+    url = "https://example.test/v/cached"
+    fresh = v_fetch(wf, proj, cache, url, ctype, body, {})
+    calls = []
+    hit = v_fetch(wf, proj, cache, url, ctype, body, {}, calls)
+    problems = []
+    if calls:
+        problems.append("the second call fetched (%d): no cache hit"
+                        % len(calls))
+    if "(cached)" not in hit:
+        problems.append("the second answer is not marked (cached): %r"
+                        % hit[:160])
+    for label, text in (("fresh", fresh), ("cached", hit)):
+        if body_section(text, "markdown") != body + "\n":
+            problems.append("the %s answer altered the body: %r"
+                            % (label, text[-160:]))
+    suite.record("V", "cache-hit-equals-fresh-verbatim", problems,
+                 detail=["application/yaml, default ttl, the same URL twice"])
+
+    # A 304 serves the stored body under the stored headers.
+    url = "https://example.test/v/revalidated"
+    v_fetch(wf, proj, cache, url, ctype, body, {}, extra={"ETag": '"v1"'})
+    path = entry_path(wf, cache, url)
+    problems = []
+    if not os.path.isfile(path):
+        problems.append("the first fetch wrote no entry")
+    else:
+        entry = read_json(path)
+        entry["fetched_at"] = int(time.time()) - 10 ** 7
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(entry, fh)
+    calls = []
+    text = v_fetch(wf, proj, cache, url, None, "", {}, calls, status=304,
+                   extra={"ETag": '"v1"'})
+    if len(calls) != 1 or calls[0][1].get("If-None-Match") != '"v1"':
+        problems.append("no conditional refetch: %r" % calls)
+    if "(revalidated)" not in text:
+        problems.append("the answer is not marked (revalidated): %r"
+                        % text[:160])
+    if body_section(text, "markdown") != body + "\n":
+        problems.append("the revalidated answer altered the body: %r"
+                        % text[-160:])
+    suite.record("V", "revalidated-304-verbatim", problems,
+                 detail=["application/yaml stored, the entry aged, then a "
+                         "304 with no Content-Type of its own"])
+
+    # Pins: HTML, XHTML and a missing content-type are still converted.
+    for n, (cid, ctype) in enumerate(V_HTML):
+        url = "https://example.test/v/html/%d" % n
+        md = body_section(v_fetch(wf, proj, cache, url, ctype, V_HTML_BODY,
+                                  {"cache_ttl": 0}), "markdown") or ""
+        txt = body_section(v_fetch(wf, proj, cache, url, ctype, V_HTML_BODY,
+                                   {"cache_ttl": 0, "output": "text"}),
+                           "text") or ""
+        problems = []
+        if not md.startswith(V_MARK):
+            problems.append("markdown did not run: %r" % md[:120])
+        if "<b>" in txt or "&amp;" in txt:
+            problems.append("text did not strip and unescape: %r" % txt[:120])
+        suite.record("V", "still-converted-%s" % cid, problems,
+                     detail=["Content-Type: %r" % (ctype,),
+                             "markdown: %r" % md[:60], "text: %r" % txt[:60]])
+
+
+# ---------------------------------------------------------------------------
 # Group E -- hygiene
 # ---------------------------------------------------------------------------
 
@@ -846,6 +1082,7 @@ def run(opts=None):
             group_l(suite, wf, ws)
             group_s(suite, wf, ws)
             group_t(suite, wf)
+            group_v(suite, wf, ws)
 
     group_e(suite, wf, originals, real_default, existed, before, pyc_before)
     suite.print_summary()

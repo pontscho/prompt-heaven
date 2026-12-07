@@ -8332,16 +8332,34 @@ def _clean_headers(raw: Any) -> Dict[str, str]:
 	return {str(k): str(v) for k, v in items if str(k).lower() not in _DROP_HEADERS}
 
 
+def _media_type(content_type: str) -> str:
+	"""The media type of a Content-Type value: parameters dropped, lowercased."""
+	return content_type.split(";", 1)[0].strip().lower()
+
+
 def _is_textual(content_type: str) -> bool:
 	if not content_type:
 		# No content-type at all: HTML is the overwhelmingly likely case for a
 		# URL a human or model picked, so converting is the useful default.
 		return True
-	mtype = content_type.split(";", 1)[0].strip().lower()
+	mtype = _media_type(content_type)
 	if mtype.startswith(_TEXTUAL_PREFIXES) or mtype in _TEXTUAL_BARE_TYPES:
 		return True
 	subtype = mtype.partition("/")[2]
 	return subtype.endswith(_TEXTUAL_SUFFIXES)
+
+
+# The only types the markdown/text conversion is for. Every other textual type
+# (JSON, TOML, YAML, CSV, plain text, and XML and SVG too: an XML document is
+# not an HTML page) is returned verbatim, because the HTML pipeline rewrites
+# it: lxml eats a '<' and unescapes '&amp;', markdownify escapes '_' and '*',
+# and the strip/blank-line collapse loses indentation.
+_HTML_MEDIA_TYPES = frozenset({"text/html", "application/xhtml+xml"})
+
+
+def _is_html(content_type: str) -> bool:
+	# No content-type: the same HTML default _is_textual takes.
+	return not content_type or _media_type(content_type) in _HTML_MEDIA_TYPES
 
 
 # One status-line label per transport. The key is the response's transport (the
@@ -8442,12 +8460,15 @@ def _format_response(
 	output = view["output"]
 	max_answer_chars = view["max_answer_chars"]
 	extract = not output.endswith("_full")
-	if output.startswith("markdown"):
-		content = _to_markdown(body, extract)
-	elif output.startswith("text"):
-		content = _to_text(body, extract)
-	else:  # html
+	lower = {k.lower(): v for k, v in resp_headers.items()}
+	# The headers are the response's or, for a cached or revalidated answer, the
+	# stored ones, so all three call sites decide on the same content-type.
+	if output == "html" or not _is_html(lower.get("content-type", "") or ""):
 		content = body or ""
+	elif output.startswith("markdown"):
+		content = _to_markdown(body, extract)
+	else:  # text, text_full
+		content = _to_text(body, extract)
 
 	# The FILE gets the whole converted document, never the paged window: a
 	# saved artefact that stops at max_answer_chars carries nothing to say the
@@ -8459,7 +8480,6 @@ def _format_response(
 		except ValueError as exc:
 			return {"error": str(exc)}
 
-	lower = {k.lower(): v for k, v in resp_headers.items()}
 	cookie_rows = _set_cookie_display(set_cookies, max_answer_chars)
 
 	if view["raw"]:
@@ -9345,7 +9365,9 @@ WEBFETCH_CALL_TOOL = {
 		"Output modes: `markdown` (default — main-content extraction: nav/header/"
 		"footer/aside dropped, <main>/<article>/[role=main] preferred), "
 		"`markdown_full` (whole DOM, use when extraction loses something), "
-		"`text`, `text_full`, `html` (raw).\n\n"
+		"`text`, `text_full`, `html` (raw). Only HTML (text/html, "
+		"application/xhtml+xml, or no content-type) is converted; any other text "
+		"type (JSON, TOML, YAML, CSV, plain, XML) is returned verbatim in every mode.\n\n"
 		"Long pages are paged by LINE, not truncated mid-structure: the last line "
 		"reports `[showing rows 1-N of M; offset=N for more]` — pass that `offset` "
 		"back to continue.\n\n"

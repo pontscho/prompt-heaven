@@ -553,7 +553,9 @@ cached `Scripts/mcp-webfetch.py:_transport_label`. The impersonation branch
 [[0026-speak-chrome-from-the-stdlib-verify-by-default]]. Alongside it: a content-type gate that refuses non-textual
 bodies instead of mojibaking them, main-content extraction
 (nav/header/footer/aside decomposed, `main`/`article`/`[role=main]` preferred,
-`markdown_full` to opt out) `Scripts/mcp-webfetch.py:_main_content`, line-based
+`markdown_full` to opt out) `Scripts/mcp-webfetch.py:_main_content` -- for
+HTML only: any other text type (JSON, TOML, YAML, CSV, plain, XML) is returned
+verbatim in every output mode `Scripts/mcp-webfetch.py:_is_html` --, line-based
 paging on the fleet's shared `_rows_note` wording, ETag/If-None-Match
 revalidation that refreshes a cache entry in place on a 304, and an SSRF guard
 refusing loopback/private/link-local unless `allow_private=true`
